@@ -6,6 +6,7 @@ training worker only holds a ``TrainBatch | None``; roles and consumers borrow i
 
 from __future__ import annotations
 
+import hashlib
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Iterator, Literal, Sequence, cast
 
@@ -25,6 +26,7 @@ from .pack import RankPlan, TokenBatchProto
 if TYPE_CHECKING:
     from torch.distributed.device_mesh import DeviceMesh
 
+    from xtuner.v1.data_proto.rl_data import BorrowedPixelRef
     from xtuner.v1.model.base import TransformerConfig
     from xtuner.v1.rl.distillation import DistillationConfig, DistillationTrainerAdapter
 
@@ -93,6 +95,7 @@ class TrainBatch:
         teacher_loss_keys: list[str],
         distillation_config: DistillationConfig | None,
     ) -> None:
+        _validate_borrowed_pixels(states)
         self.plan = rank_plan
         self.attrs = attrs
         self.pack_max_length = pack_max_length
@@ -578,6 +581,26 @@ def get_train_seq_ctx(
     return seq_ctx
 
 
+def _validate_borrowed_pixels(states: list[RolloutState]) -> None:
+    # 在 load_train_batch 回执前逐个检查不可变对象，不把整个批次的像素常驻在 worker。
+    checked: set[BorrowedPixelRef] = set()
+    for state in states:
+        pixels = state.mm_info.get("pixel_values") if state.mm_info else None
+        if not isinstance(pixels, tuple):
+            continue
+        for part in pixels:
+            if part in checked:
+                continue
+            array = ray.get(part.ref)[part.index]
+            if array.shape != part.shape or array.dtype.str != part.dtype or not array.flags.c_contiguous:
+                raise ValueError("Unexpected borrowed pixel array layout")
+            digest = hashlib.sha256(part.digest_prefix)
+            digest.update(memoryview(array))
+            if digest.hexdigest() != part.sha256:
+                raise ValueError("Borrowed pixel digest mismatch")
+            checked.add(part)
+
+
 def _get_sp_process_group(sp_mesh: DeviceMesh | None) -> dist.ProcessGroup | None:
     if sp_mesh is None or sp_mesh.size() <= 1:
         return None
@@ -591,6 +614,22 @@ def _get_sp_process_group(sp_mesh: DeviceMesh | None) -> dist.ProcessGroup | Non
     if "hccl" in backend or (backend != "nccl" and "gloo" not in backend):
         return None
     return group
+
+
+def _resolve_pixel_parts(name: str, value: list) -> torch.Tensor:
+    parts: list[tuple[ray.ObjectRef, int | None]] = []
+    for sample in value:
+        if isinstance(sample, tuple):
+            parts.extend((part.ref, part.index) for part in sample)
+        else:
+            assert isinstance(sample, ray.ObjectRef), f"{name} must be a list of Ray ObjectRef or pixel bundles"
+            parts.append((sample, None))
+    refs = list(dict.fromkeys(ref for ref, _ in parts))
+    arrays = dict(zip(refs, ray.get(refs), strict=True))
+    ordered = [arrays[ref] if index is None else arrays[ref][index] for ref, index in parts]
+    if all(isinstance(item, np.ndarray) for item in ordered):
+        return torch.from_numpy(np.concatenate(ordered, axis=0))
+    return torch.cat([torch.as_tensor(item) for item in ordered], dim=0)
 
 
 def resolve_mm_inputs(seq_ctx: SequenceContext, *, sp_mesh: DeviceMesh | None = None) -> None:
@@ -614,18 +653,16 @@ def resolve_mm_inputs(seq_ctx: SequenceContext, *, sp_mesh: DeviceMesh | None = 
         value = getattr(seq_ctx, name, None)
         if value is None or isinstance(value, torch.Tensor):
             continue
-        assert isinstance(value, list) and all(isinstance(ref, ray.ObjectRef) for ref in value), (
-            f"{name} must be a list of Ray ObjectRef, got {type(value)}"
-        )
+        assert isinstance(value, list), f"{name} must be a list of Ray ObjectRef or pixel bundles, got {type(value)}"
         if sp_group is None:
-            setattr(seq_ctx, name, torch.cat([torch.as_tensor(item) for item in ray.get(value)], dim=0))
+            setattr(seq_ctx, name, _resolve_pixel_parts(name, value))
             continue
         # 仅 SP rank 0 拉取并拼接；异常时广播错误文本（而非 tensor）唤醒 follower，防止通信死锁。
         leader_exc: Exception | None = None
         payload: torch.Tensor | str | None = None
         if dist.get_rank(sp_group) == 0:
             try:
-                payload = torch.cat([torch.as_tensor(item) for item in ray.get(value)], dim=0)
+                payload = _resolve_pixel_parts(name, value)
             except Exception as exc:
                 leader_exc = exc
                 payload = f"{type(exc).__name__}: {exc}"
