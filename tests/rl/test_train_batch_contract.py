@@ -268,6 +268,50 @@ class TestBatchLifecycle(unittest.TestCase):
             "has_routed_experts": False,
         }
 
+    def test_mixed_pixel_refs_keep_order_and_ownership(self) -> None:
+        import hashlib
+
+        import numpy as np
+        import ray
+
+        from xtuner.v1.data_proto.rl_data import BorrowedPixelRef
+        from xtuner.v1.rl.trainer.pack import RankPlan
+        from xtuner.v1.rl.trainer.train_batch import TrainBatch, resolve_mm_inputs
+
+        direct, bundle = ray.ObjectRef.from_random(), ray.ObjectRef.from_random()
+        a, b, c = (np.full((4, 3), n, dtype=np.float32) for n in range(3))
+        store = {direct: a, bundle: [b, c]}
+        parts = tuple(
+            BorrowedPixelRef(bundle, i, x.shape, x.dtype.str, hashlib.sha256(x).hexdigest())
+            for i, x in enumerate((b, c))
+        )
+        plain, borrowed = canonical_state(1), canonical_state(2)
+        plain.mm_info = {"pixel_values": direct}
+        borrowed.mm_info = {"pixel_values": (parts[1], parts[0], parts[1])}
+        with patch("ray.get", side_effect=store.__getitem__) as get:
+            batch = TrainBatch(
+                [plain, borrowed],
+                RankPlan(global_indices=(0, 1), steps=(((0, 1),),)),
+                self._batch_attr(),
+                MagicMock(),
+                pack_max_length=10,
+                model_cfg=SimpleNamespace(n_routed_experts=0),
+                teacher_loss_keys=[],
+                distillation_config=None,
+            )
+            get.side_effect = lambda refs: [store[ref] for ref in refs]
+            for order, expected in [((0, 1), [a, c, b, c]), ((1, 0), [c, b, c, a])]:
+                ctx = batch.materialize(order).full_data["seq_ctx"]
+                get.reset_mock()
+                resolve_mm_inputs(ctx)
+                get.assert_called_once()
+                self.assertCountEqual(get.call_args.args[0], [direct, bundle])
+                torch.testing.assert_close(ctx.pixel_values, torch.from_numpy(np.concatenate(expected)))
+        trainer = SimpleNamespace(_release_trace_sessions=MagicMock(return_value=set()))
+        with patch("xtuner.v1.train.rl_trainer.free_object_refs") as free:
+            BaseRLTrainer._release_train_batch_resources(trainer, [[plain, borrowed]])
+        free.assert_called_once_with([direct])
+
     def test_loaded_batch_maps_states_per_rank_and_releases(self):
         from xtuner.v1.rl.trainer.pack import PackPlan, RankPlan
 
