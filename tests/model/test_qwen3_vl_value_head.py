@@ -39,7 +39,7 @@ class TestQwen3VLValueHead:
                 model = config.build()
                 mesh = DeviceMesh("cpu", [0])
                 model.lm_head.weight = torch.nn.Parameter(distribute_tensor(model.lm_head.weight, mesh, [Replicate()]))
-                seq_ctx = SequenceContext.from_input_ids((torch.tensor([[1, 2, 3]]),))
+                seq_ctx = SequenceContext.from_input_ids((torch.tensor([[1, 2, 3]]),), device="cpu")
                 seq_ctx.position_ids = torch.arange(3).unsqueeze(0)
                 seq_ctx.to("cpu")
 

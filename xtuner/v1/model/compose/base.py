@@ -97,7 +97,11 @@ class BaseComposeModel(BaseModel):
         if freeze_language:
             self.language_model.requires_grad_(False)
             self.language_model.eval()
-            log_rank0.info("Freeze language model")
+            head = getattr(self.config.text_config, "head_config", None)
+            if head is not None and head.type == "value_head":
+                self.language_model.lm_head.requires_grad_(True)
+                self.language_model.lm_head.train()
+            log_rank0.info("Freeze language model backbone")
 
     @override
     def init_weights(self) -> None:
@@ -206,7 +210,7 @@ class BaseComposeModel(BaseModel):
 
         if dist.get_rank() == 0:
             with open(hf_dir / "model.safetensors.index.json", "w") as f:
-                json.dump({"weight_map": weight_map_dict}, f, indent=4)
+                json.dump({"metadata": {}, "weight_map": weight_map_dict}, f, indent=4)
         dist.barrier()
 
     def async_save_hf(

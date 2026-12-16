@@ -316,17 +316,38 @@ class RLDataPacker:
         padding_tokens = self._count_padding_tokens(packed_data_indices, data_lengths)
         return packed_data_indices, padding_tokens
 
-    def plan(self, data_lengths: Sequence[int]) -> PackPlan:
+    def plan(
+        self,
+        data_lengths: Sequence[int],
+        *,
+        patch_counts: Sequence[int] | None = None,
+        max_patches: int | None = None,
+    ) -> PackPlan:
         """Build the per-rank plan with global mapping and packing metrics.
+
+        Without a patch budget the plan is exactly the configured strategy's plan. With one,
+        the strategy plan is built first from real token lengths; every pack whose visual
+        patches exceed ``max_patches`` is then split in place (sample order kept) inside its
+        DP rank and optimizer step, and each step is re-aligned across DP ranks by reusing
+        existing empty packs before adding new ones.
 
         Args:
             data_lengths (Sequence[int]): Training token length of every sample.
+            patch_counts (Sequence[int] | None): Visual patch count of every sample, aligned
+                with ``data_lengths``. Must be given together with ``max_patches``.
+            max_patches (int | None): Maximum visual patches of one pack.
 
         Returns:
             PackPlan: One ``RankPlan`` per DP rank plus packing statistics.
         """
         plan_begin = time.perf_counter()
+        if (patch_counts is None) != (max_patches is None):
+            raise ValueError("patch_counts and max_patches must be given together")
         packed_plan, padding_tokens = self.pack(data_lengths)
+        if patch_counts is not None and max_patches is not None:
+            self._check_patch_budget(data_lengths, patch_counts, max_patches)
+            packed_plan = self._split_by_patch_budget(packed_plan, patch_counts, max_patches)
+            padding_tokens = self._count_padding_tokens(packed_plan, data_lengths)
         ranks: list[RankPlan] = []
         for dp_plan in packed_plan:
             global_indices = tuple(sorted({index for step in dp_plan for pack in step for index in pack}))
@@ -525,6 +546,43 @@ class RLDataPacker:
             for dp_rank in range(self.dp_size):
                 missing_packs = max_packs - len(packed_data_indices[dp_rank][step_idx])
                 packed_data_indices[dp_rank][step_idx].extend([[] for _ in range(missing_packs)])
+
+    def _check_patch_budget(self, data_lengths: Sequence[int], patch_counts: Sequence[int], max_patches: int) -> None:
+        if len(patch_counts) != len(data_lengths):
+            raise ValueError("patch_counts and data_lengths must have the same length")
+        if max_patches <= 0:
+            raise ValueError(f"max_patches must be positive, got {max_patches}")
+        for data_index, patch_count in enumerate(patch_counts):
+            if patch_count < 0:
+                raise ValueError(f"Sample {data_index} has negative patch count {patch_count}")
+            if patch_count > max_patches:
+                raise ValueError(
+                    f"Single sample {data_index} patch count {patch_count} exceeds max_patches {max_patches}"
+                )
+
+    def _split_by_patch_budget(
+        self, packed_data_indices: PackedDataIndices, patch_counts: Sequence[int], max_patches: int
+    ) -> PackedDataIndices:
+        # 只拆超预算的 pack，子 pack 留在原 DP rank 与 optimizer step；无超预算的 step 原样保留。
+        result: PackedDataIndices = [[list(step) for step in dp_plan] for dp_plan in packed_data_indices]
+        num_steps = len(result[0]) if result else 0
+        for step_idx in range(num_steps):
+            steps = [dp_plan[step_idx] for dp_plan in result]
+            if all(sum(patch_counts[i] for i in pack) <= max_patches for step in steps for pack in step):
+                continue
+            split_steps: list[OptimizerStepPackIndices] = []
+            for step in steps:
+                split_step: OptimizerStepPackIndices = []
+                for pack in step:
+                    if pack:
+                        split_step.extend(get_greedy_pack_infos(pack, [patch_counts[i] for i in pack], max_patches))
+                split_steps.append(split_step)
+            # 先复用原有的空 pack 槽位，只有拆分后实包数超过原对齐数时才追加空 pack。
+            target = max(max(len(step) for step in steps), max(len(step) for step in split_steps))
+            for dp_rank, split_step in enumerate(split_steps):
+                split_step.extend([] for _ in range(target - len(split_step)))
+                result[dp_rank][step_idx] = split_step
+        return result
 
     def _count_padding_tokens(
         self,
