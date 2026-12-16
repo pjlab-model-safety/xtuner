@@ -320,12 +320,20 @@ class RoleWorker(ABC):
         # Make max_memory/reserved_memory below this step's peak instead of the
         # process-lifetime peak (~2us, no sync).
         DEVICE_MODULE.reset_peak_memory_stats()
+        vision_modules, vision_only = self._trainable_vision_modules()
+        # Text-only or frozen-vision models take no extra collective and keep the old path.
+        no_media = bool(vision_modules) and not self._any_rank_has_media(items)
         with self._maybe_profiling(global_train_step):
             train_step_info = self.engine.train_step(data_batches=items)
-        grad_norm = self.engine.clip_grad_norm()
-        applied = self.engine.step_optimizer(grad_norm)
-        if applied and self.lr_scheduler is not None:
-            self.lr_scheduler.step()
+        if no_media and vision_only:
+            self.engine.model.scale_and_reduce_grad()
+            self.engine.optimizer.zero_grad()
+            grad_norm = torch.zeros((), device=self.device)
+        else:
+            grad_norm = self.engine.clip_grad_norm(discard_grad_modules=vision_modules if no_media else ())
+            applied = self.engine.step_optimizer(grad_norm)
+            if applied and self.lr_scheduler is not None:
+                self.lr_scheduler.step()
 
         engine_logs_info = dict(train_step_info.pop("logs_info"))  # type: ignore[misc]
         engine_extra_info = train_step_info.pop("extra_info")  # type: ignore[misc]
@@ -378,6 +386,35 @@ class RoleWorker(ABC):
     def _extra_step_metrics(self) -> dict[str, float]:
         """Role-specific per-step metrics merged into the training log."""
         return {}
+
+    def _trainable_vision_modules(self) -> tuple[tuple[torch.nn.Module, ...], bool]:
+        """Vision tower / projector that still have trainable parameters, and
+        whether they hold every trainable parameter of the model."""
+        model = self.engine.model
+        modules = tuple(
+            module
+            for name in ("vision_tower", "multi_modal_projector")
+            if isinstance(module := getattr(model, name, None), torch.nn.Module)
+            and any(p.requires_grad for p in module.parameters())
+        )
+        if not modules:
+            return (), False
+        vision_ids = {id(p) for module in modules for p in module.parameters()}
+        vision_only = all(id(p) in vision_ids for _, p in model.trainable_parameters())
+        return modules, vision_only
+
+    def _any_rank_has_media(self, items: list[ModelItem]) -> bool:
+        """Whether any pack of this step on any rank carries images or video."""
+        local = any(
+            tensor is not None and tensor.numel() > 0
+            for item in items
+            for tensor in (item["seq_ctx"].pixel_values, item["seq_ctx"].pixel_values_videos)
+        )
+        # NCCL-only process groups reject CPU tensors; keep it on the device.
+        flag = torch.tensor(float(local), device=self.device)
+        if dist.is_available() and dist.is_initialized():
+            dist.all_reduce(flag, op=dist.ReduceOp.MAX)
+        return bool(flag.item())
 
     def _masked_token_count(self, batch: TrainBatch, packs: list[list[int]]) -> int:
         """Count trainable tokens across all ranks for a set of packs.

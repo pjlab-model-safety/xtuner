@@ -8,6 +8,7 @@ import threading
 import time
 import traceback
 from concurrent.futures import Future, ThreadPoolExecutor, wait
+from copy import copy
 from pathlib import Path
 from typing import Any, Dict, List, cast
 
@@ -39,7 +40,7 @@ from xtuner.v1.model.base import (
     ModelOutputs,
     XTunerBaseModelConfig,
 )
-from xtuner.v1.optim.optimizer import Optimizer
+from xtuner.v1.optim import AdamW, Optimizer
 from xtuner.v1.patch import InterleavedShardLoadPlanner, InterleavedShardSavePlanner
 from xtuner.v1.patch.xtuner_storage import XtunerCacheWriter, _get_async_dcp_save_timeout
 from xtuner.v1.profiler.prober import ProberList
@@ -273,9 +274,20 @@ class TrainEngine:
         self.model.init_weights()
 
     @_no_grad
-    def clip_grad_norm(self, do_clip: bool = True, dtype=torch.float32):
+    def clip_grad_norm(
+        self,
+        do_clip: bool = True,
+        dtype=torch.float32,
+        discard_grad_modules: tuple[torch.nn.Module, ...] = (),
+    ):
         ProberList.before_clip_grad_norm(self.model)
         self.model.scale_and_reduce_grad()
+        # Grads of these modules are dropped after the sync and before norm/clip: the optimizer then
+        # skips them (no momentum, no weight decay) and they do not enter the global grad norm.
+        # Every rank must pass the same modules, or the grad norm collectives diverge.
+        for module in discard_grad_modules:
+            for param in module.parameters():
+                param.grad = None
 
         trainable_params = [p for _, p in self.model.trainable_parameters()]
         all_grads = [p.grad for p in trainable_params if p.grad is not None]
@@ -380,11 +392,37 @@ class TrainEngine:
                 save_dtype=save_dtype,
             )
 
+    def _dcp_optimizer(self, *, cpu_offload: bool, for_load: bool) -> Optimizer:
+        optim = self.optimizer
+        if type(optim) is not AdamW:
+            return optim
+
+        # DCP takes a dummy step on empty state but leaves partially initialized AdamW state incomplete.
+        for group in optim.param_groups:
+            for param in group["params"]:
+                if optim.state.get(param):
+                    continue
+                if not for_load and optim is self.optimizer:
+                    optim = copy(optim)
+                    optim.state = optim.state.copy()
+                device = "cpu" if cpu_offload else param.device
+                step_device = param.device if group["capturable"] or group["fused"] else "cpu"
+                state = {
+                    "step": torch.zeros((), device=step_device, dtype=torch.float32),
+                    "exp_avg": torch.zeros_like(param, device=device),
+                    "exp_avg_sq": torch.zeros_like(param, device=device),
+                }
+                if group["amsgrad"]:
+                    state["max_exp_avg_sq"] = torch.zeros_like(param, device=device)
+                optim.state[param] = state
+        return optim
+
     def _get_dcp_state_dict(
         self,
         *,
         cpu_offload: bool,
         save_optimizer: bool = True,
+        for_load: bool = False,
     ) -> dict[str, Any]:
         options = StateDictOptions(
             cpu_offload=cpu_offload,
@@ -397,7 +435,8 @@ class TrainEngine:
 
         if save_optimizer:
             with profile_time_and_memory("[DCP Collect Optimizer State Dict]"):
-                state_dict["optimizer"] = get_optimizer_state_dict(self.model, self.optimizer, options=options)
+                optimizer = self._dcp_optimizer(cpu_offload=cpu_offload, for_load=for_load)
+                state_dict["optimizer"] = get_optimizer_state_dict(self.model, optimizer, options=options)
 
         return state_dict
 
@@ -557,7 +596,7 @@ class TrainEngine:
                 _ = mod.float8_handler
 
         load_optimizer = load_states or load_args
-        state_dict = self._get_dcp_state_dict(cpu_offload=True, save_optimizer=load_optimizer)
+        state_dict = self._get_dcp_state_dict(cpu_offload=True, save_optimizer=load_optimizer, for_load=True)
 
         if self.has_freeze_params:
             set_options = StateDictOptions(cpu_offload=True, strict=False)
