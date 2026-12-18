@@ -48,7 +48,7 @@ def test_training_worker_keeps_ray_routes_and_padding_in_uint16():
     )
 
     with patch("xtuner.v1.rl.trainer.train_batch.ray.get", return_value=routed_experts):
-        resolve_pack_refs(seq_ctx, model_cfg=_language_cfg(n_routed_experts=65536), pack_max_length=2)
+        resolve_pack_refs(seq_ctx, model_cfg=_language_cfg(n_routed_experts=65536))
 
     assert seq_ctx.rollout_routed_experts.dtype == torch.uint16
     torch.testing.assert_close(
@@ -64,7 +64,7 @@ def test_training_worker_uses_uint16_for_full_padding_batch():
         rollout_routed_experts=torch.empty(0),
     )
 
-    resolve_pack_refs(seq_ctx, model_cfg=_language_cfg(n_routed_experts=257), pack_max_length=2)
+    resolve_pack_refs(seq_ctx, model_cfg=_language_cfg(n_routed_experts=257))
 
     assert seq_ctx.rollout_routed_experts.dtype == torch.uint16
     assert seq_ctx.rollout_routed_experts.shape == (2, 2, 2)
@@ -80,7 +80,7 @@ def test_training_worker_preserves_long_fallback():
     )
 
     with patch("xtuner.v1.rl.trainer.train_batch.ray.get", return_value=routed_experts):
-        resolve_pack_refs(seq_ctx, model_cfg=_language_cfg(n_routed_experts=65537), pack_max_length=1)
+        resolve_pack_refs(seq_ctx, model_cfg=_language_cfg(n_routed_experts=65537))
 
     assert seq_ctx.rollout_routed_experts.dtype == torch.long
     assert seq_ctx.rollout_routed_experts[0, 0, 0].item() == 65536

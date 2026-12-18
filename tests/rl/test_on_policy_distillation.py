@@ -839,7 +839,7 @@ class TestTeacherOutputRegroupAndScatter(unittest.TestCase):
                         {(0, 1): loss_ctx},
                         sample_locations,
                         sp_mesh=None,
-                        pack_max_length=6,
+                        pack_lengths={(0, 1): 6},
                     )
 
                 self.assertEqual(grad_states, [False, False])
@@ -866,7 +866,7 @@ class TestTeacherOutputRegroupAndScatter(unittest.TestCase):
         for mode, top_k in [("sampled_token", None), ("topk", 2)]:
             for sp_rank in (0, 1):
                 with self.subTest(mode=mode, sp_rank=sp_rank):
-                    # Original pack (0, 1) has pack_max_length=8 (each SP rank owns 4 tokens):
+                    # Original pack (0, 1) is padded to 8 tokens (each SP rank owns 4 tokens):
                     # sample 0 -> teacher 0, len 3 at [0:3] -> values [10, 11, 12]
                     # sample 1 -> teacher 1, len 3 at [3:6] -> values [20, 21, 22]
                     # tail padding at [6:8] -> 0
@@ -922,7 +922,7 @@ class TestTeacherOutputRegroupAndScatter(unittest.TestCase):
                     )
                     loss_ctx = SimpleNamespace(
                         loss_kwargs=SimpleNamespace(
-                            # Local SP shard has length 4, global pack_max_length is 8.
+                            # Local SP shard has length 4, global padded length is 8.
                             shifted_labels=torch.zeros((1, 4), dtype=torch.long),
                             teacher_logprobs=None,
                             target_token_ids=None,
@@ -962,7 +962,7 @@ class TestTeacherOutputRegroupAndScatter(unittest.TestCase):
                             {(0, 1): loss_ctx},
                             sample_locations,
                             sp_mesh=sp_mesh,
-                            pack_max_length=8,
+                            pack_lengths={(0, 1): 8},
                         )
 
                     expected_global_lp = torch.tensor([[10.0, 11.0, 12.0, 20.0, 21.0, 22.0, 0.0, 0.0]])
@@ -1052,7 +1052,7 @@ class TestTeacherOutputRegroupAndScatter(unittest.TestCase):
                 {(0,): loss_ctx},
                 {0: ((0,), 0, 2)},
                 sp_mesh=sp_mesh,
-                pack_max_length=4,
+                pack_lengths={(0,): 4},
             )
 
         self.assertEqual(called_teachers, [0, 2])
@@ -1064,10 +1064,11 @@ class TestTeacherOutputRegroupAndScatter(unittest.TestCase):
         manager = self._make_grouped_manager(teachers=[MagicMock(), MagicMock()], mode="sampled_token")
         captured: dict[str, Any] = {}
 
-        def fake_grouped(teacher_packs, loss_ctx_by_pack, sample_locations, *, sp_mesh=None, pack_max_length=None):
+        def fake_grouped(teacher_packs, loss_ctx_by_pack, sample_locations, *, sp_mesh=None, pack_lengths=None):
             captured["teacher_packs"] = teacher_packs
             captured["loss_ctx_by_pack"] = dict(loss_ctx_by_pack)
             captured["sample_locations"] = dict(sample_locations)
+            captured["pack_lengths"] = dict(pack_lengths or {})
             return TrainTeacherTimings()
 
         original_pack = SimpleNamespace(
@@ -1075,6 +1076,7 @@ class TestTeacherOutputRegroupAndScatter(unittest.TestCase):
             lengths=(2, 3),
             full_data={
                 "teacher_indices": torch.tensor([[1, 1, 0, 0, 0, -1]], dtype=torch.long),
+                "shifted_labels": torch.zeros((1, 6), dtype=torch.long),
             },
         )
         regrouped_by_chunk = {
@@ -1117,6 +1119,7 @@ class TestTeacherOutputRegroupAndScatter(unittest.TestCase):
             )
 
         self.assertEqual(captured["sample_locations"], {0: ((0, 1), 0, 2), 1: ((0, 1), 2, 5)})
+        self.assertEqual(captured["pack_lengths"], {(0, 1): 6})
         self.assertEqual(list(captured["loss_ctx_by_pack"].keys()), [(0, 1)])
         self.assertEqual([p.sample_indices for p in captured["teacher_packs"][0]], [(1,)])
         self.assertEqual([p.sample_indices for p in captured["teacher_packs"][1]], [(0,)])
