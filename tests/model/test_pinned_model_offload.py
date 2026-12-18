@@ -3,6 +3,7 @@
 import importlib
 import io
 import os
+import weakref
 from collections import OrderedDict
 from pathlib import Path
 from typing import Any
@@ -183,6 +184,30 @@ class TestModelOffloadCPU:
         model.value.sum().backward()
         torch.testing.assert_close(model.value.grad, torch.ones(2))
 
+    def test_offload_swaps_parameters_with_tracing_weakrefs(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        # torch.compile's tracing keeps weak references to the parameters it saw (pytorch/pytorch#170770);
+        # Module._apply swaps DTensor parameters and torch.utils.swap_tensors refuses tensors with weak references.
+        base_module = importlib.import_module("xtuner.v1.model.base")
+        monkeypatch.setattr(base_module.DEVICE_MODULE, "synchronize", lambda: None)
+        dist.init_process_group("gloo", init_method=f"file://{tmp_path / 'pg'}", rank=0, world_size=1)
+        try:
+            model = PrecisionModel()
+            mesh = init_device_mesh("cpu", (1,))
+            local = torch.tensor([1.125, 2.25])
+            spec = DTensorSpec(mesh, (Replicate(),), tensor_meta=TensorMeta(local.shape, local.stride(), local.dtype))
+            model.scale = nn.Parameter(DTensor(local, spec, requires_grad=True))
+            traced = weakref.ref(model.scale)
+            swap_tensors = torch.utils.swap_tensors
+            for _ in range(2):
+                model.to_device("cpu")
+                assert model.scale is traced()
+                torch.testing.assert_close(_local(model.scale), local)
+            assert torch.utils.swap_tensors is swap_tensors
+        finally:
+            dist.destroy_process_group()
+
 
 @pytest.mark.gpu
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA")
@@ -227,6 +252,29 @@ class TestModelOffloadGPU:
                 for name, value in model.state_dict().items():
                     torch.testing.assert_close(_local(value).cpu(), original[name])
                 assert model.scale.dtype == model.running_stat.dtype == torch.float32
+        finally:
+            dist.destroy_process_group()
+
+    def test_device_roundtrip_keeps_traced_replicate_parameters(self, tmp_path: Path) -> None:
+        # The same weak references as test_offload_swaps_parameters_with_tracing_weakrefs, through Module.to.
+        torch.cuda.set_device(int(os.environ.get("LOCAL_RANK", 0)))
+        backend = "cpu:gloo,cuda:nccl"
+        if "RANK" in os.environ:
+            dist.init_process_group(backend)
+        else:
+            dist.init_process_group(backend, init_method=f"file://{tmp_path / 'pg'}", rank=0, world_size=1)
+        try:
+            model = PrecisionModel("cuda")
+            model.fully_shard(FSDPConfig(param_dtype=torch.bfloat16, torch_compile=False))
+            assert isinstance(model.scale, DTensor)
+            traced = weakref.ref(model.scale)
+            original = {name: _local(value).detach().cpu().clone() for name, value in model.state_dict().items()}
+            for _ in range(2):
+                model.to_device("cpu")
+                model.to_device("cuda")
+                assert model.scale is traced() and _local(model.scale).device.type == "cuda"
+                for name, value in model.state_dict().items():
+                    torch.testing.assert_close(_local(value).cpu(), original[name])
         finally:
             dist.destroy_process_group()
 
