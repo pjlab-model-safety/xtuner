@@ -428,7 +428,7 @@ class TestNativeMultimodalHTTPTrace:
                     assert pack["seq_ctx"].input_ids.tolist() == [part["input_ids"][:-1]]
                     assert pack["shifted_labels"].tolist() == [part["labels"][1:]]
                     assert pack["rollout_logprobs"].tolist() == [part["logprobs"][1:]]
-                    resolve_pack_refs(pack["seq_ctx"], model_cfg=model_cfg, pack_max_length=pack_len)
+                    resolve_pack_refs(pack["seq_ctx"], model_cfg=model_cfg)
                     assert pack["seq_ctx"].pixel_values.shape == (4 * len(part["image_data"]), 3)
                     assert pack["seq_ctx"].rollout_routed_experts.shape == (pack_len, 1, 1)
 
@@ -3335,7 +3335,7 @@ class TestMultimodalTrainingEndToEnd:
                 assert seq_ctx.mm_token_type_ids is None
             else:
                 assert seq_ctx.mm_token_type_ids.tolist() == [[0, 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 0]]
-            resolve_pack_refs(seq_ctx, model_cfg=model_cfg, pack_max_length=12)
+            resolve_pack_refs(seq_ctx, model_cfg=model_cfg)
             torch.testing.assert_close(seq_ctx.pixel_values, torch.from_numpy(store[pixel_ref]).repeat(2, 1))
             assert seq_ctx.rollout_routed_experts.shape == (12, 1, 1)
             assert seq_ctx.rollout_routed_experts[:10, 0, 0].tolist() == [1, 2, 3, 4, 5, 1, 2, 3, 4, 5]
@@ -3371,7 +3371,7 @@ class TestMultimodalTrainingEndToEnd:
         model_cfg = SimpleNamespace(n_routed_experts=32, num_hidden_layers=1, num_experts_per_tok=1)
         batch = _make_mm_train_batch(states, pack_max_length=len(prompt2), model_cfg=model_cfg)
         seq_ctx = batch.materialize((0,)).full_data["seq_ctx"]
-        resolve_pack_refs(seq_ctx, model_cfg=model_cfg, pack_max_length=len(prompt2))
+        resolve_pack_refs(seq_ctx, model_cfg=model_cfg)
         assert seq_ctx.mm_token_type_ids.tolist() == [[0, 1, 0, 0, 0, 1, 0, 0, 0]]
         assert seq_ctx.pixel_values.shape == (8, 3)
         assert seq_ctx.rollout_routed_experts.ravel().tolist() == list(range(11, 11 + len(prompt2)))

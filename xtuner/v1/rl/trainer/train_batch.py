@@ -17,7 +17,7 @@ from xtuner.v1.data_proto.rl_data import MM_PIXEL_FIELDS, RolloutState
 from xtuner.v1.data_proto.sequence_context import SequenceContext
 from xtuner.v1.model.compose.base import BaseComposeConfig
 
-from .pack import RankPlan, TokenBatchProto
+from .pack import RankPlan, TokenBatchProto, check_pack_align, pack_capacity
 
 
 if TYPE_CHECKING:
@@ -70,6 +70,8 @@ class TrainBatch:
         attrs (TrainBatchAttr): Batch-level attributes shared by all workers.
         teacher_adapter (DistillationTrainerAdapter): Rollout teacher target adapter.
         pack_max_length (int): Token capacity of one pack.
+        pack_align (int | None): Tail alignment of one pack; the pack is padded to
+            :func:`~xtuner.v1.rl.trainer.pack.pack_capacity`. Defaults to None.
         model_cfg (TransformerConfig | BaseComposeConfig): Model config used for
             routed-expert padding.
         teacher_loss_keys (list[str]): Extra loss fields required on every pack.
@@ -85,6 +87,7 @@ class TrainBatch:
         teacher_adapter: DistillationTrainerAdapter,
         *,
         pack_max_length: int,
+        pack_align: int | None = None,
         model_cfg: TransformerConfig | BaseComposeConfig,
         teacher_loss_keys: list[str],
         distillation_config: DistillationConfig | None,
@@ -92,6 +95,8 @@ class TrainBatch:
         self.plan = rank_plan
         self.attrs = attrs
         self.pack_max_length = pack_max_length
+        check_pack_align(pack_align, pack_max_length)
+        self.pack_align = pack_align
         self.model_cfg = model_cfg
         self.teacher_loss_keys = teacher_loss_keys
         self.distillation_config = distillation_config
@@ -110,9 +115,10 @@ class TrainBatch:
         """
         samples = [self._samples[index] for index in indices]
         lengths = tuple(sample.shifted_labels.shape[1] for sample in samples)
-        padding_len = self.pack_max_length - sum(lengths)
-        if padding_len < 0:
-            raise ValueError(f"Pack tokens {sum(lengths)} exceed pack_max_length {self.pack_max_length}")
+        real_tokens = sum(lengths)
+        if real_tokens > self.pack_max_length:
+            raise ValueError(f"Pack tokens {real_tokens} exceed pack_max_length {self.pack_max_length}")
+        padding_len = pack_capacity(real_tokens, self.pack_max_length, self.pack_align) - real_tokens
 
         fields: dict[str, torch.Tensor | None] = {}
         if samples:
@@ -567,7 +573,6 @@ def resolve_pack_refs(
     seq_ctx: SequenceContext,
     *,
     model_cfg: TransformerConfig | BaseComposeConfig,
-    pack_max_length: int,
 ) -> None:
     """Materialize multimodal and routed-expert refs of one pack on CPU.
 
@@ -577,7 +582,6 @@ def resolve_pack_refs(
     Args:
         seq_ctx (SequenceContext): Packed CPU context whose refs are resolved.
         model_cfg (TransformerConfig | BaseComposeConfig): Model config.
-        pack_max_length (int): Pack capacity for dummy routed-expert padding.
 
     Returns:
         None
@@ -599,10 +603,11 @@ def resolve_pack_refs(
         assert isinstance(rollout_routed_experts, torch.Tensor), (
             f"padding experts should be a dummy tensor, bug got {type(rollout_routed_experts)}"
         )
+        assert seq_ctx.input_ids is not None
         seq_ctx.rollout_routed_experts = torch.randint(
             low=0,
             high=language_cfg.n_routed_experts,
-            size=(pack_max_length, language_cfg.num_hidden_layers, language_cfg.num_experts_per_tok),
+            size=(seq_ctx.input_ids.size(1), language_cfg.num_hidden_layers, language_cfg.num_experts_per_tok),
             dtype=storage_dtype,
         )
         return
