@@ -59,9 +59,20 @@ class Status(Enum):
     ARCHIVED = "archived"
 
 
+@dataclass(frozen=True)
+class BorrowedPixelRef:
+    """One immutable image in a shared Ray array bundle, owned by the producer."""
+
+    ref: RayObjectRef
+    index: int
+    shape: tuple[int, ...]
+    dtype: str
+    sha256: str
+    digest_prefix: bytes = b""
+
+
 class MultimodalInfo(TypedDict):
-    # 使用TypedDict给出pixel_values的类型提示
-    pixel_values: NotRequired[np.ndarray | RayObjectRef | None]
+    pixel_values: NotRequired[np.ndarray | RayObjectRef | tuple[BorrowedPixelRef, ...] | None]
     image_grid_thw: NotRequired[np.ndarray | None]
     num_img_tokens: NotRequired[list[int]]
     pixel_values_videos: NotRequired[np.ndarray | RayObjectRef | None]
@@ -423,6 +434,8 @@ def free_rollout_state_refs(rollout_state: RolloutState) -> None:
     refs: list[ObjectRef] = []
 
     def clear_object_refs(value: Any) -> Any:
+        if isinstance(value, BorrowedPixelRef):
+            return None
         if isinstance(value, ObjectRef):
             refs.append(value)
             return None

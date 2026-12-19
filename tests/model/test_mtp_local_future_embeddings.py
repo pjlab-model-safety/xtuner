@@ -172,11 +172,16 @@ def test_seven_depths_preserve_outputs_and_backward_with_checkpoint(recompute, m
         assert len(pointers) == 7
 
 
-def test_local_cache_preserves_single_microbatch_input_detach():
-    old_layer, old_source, old_states, _, _, _ = _run(False, True, 1, detach=True)
-    layer, source, states, _, _, _ = _run(True, True, 1, detach=True)
-    assert source.grad is old_source.grad is states[0].grad is old_states[0].grad is None
-    torch.testing.assert_close(layer.weight.grad, old_layer.weight.grad)
+class TestMTPInputDetach:
+    @pytest.mark.parametrize("optimized", [False, True])
+    @pytest.mark.parametrize("micro_batches", [1, 2])
+    def test_detaches_only_backbone_inputs(self, optimized: bool, micro_batches: int) -> None:
+        reference, *_ = _run(False, True, micro_batches)
+        layer, source, states, _, _, _ = _run(optimized, True, micro_batches, detach=True)
+        assert source.grad is None
+        assert all(state.grad is None for state in states)
+        assert layer.weight.grad is not None and layer.weight.grad.abs() > 0
+        torch.testing.assert_close(layer.weight.grad, reference.weight.grad)
 
 
 def test_default_uses_local_future_buffers_and_retains_explicit_legacy_opt_out():
