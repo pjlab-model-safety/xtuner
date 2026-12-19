@@ -389,9 +389,11 @@ class TrainTeacherManager:
             labels = cast(Any, ctx.loss_kwargs).shifted_labels
             global_shape = (labels.shape[0], labels.shape[1])
             if sp_enabled:
-                if pack_lengths is None:
-                    raise ValueError("pack_lengths is required for grouped Teacher outputs with SP")
-                global_shape = (labels.shape[0], pack_lengths[original_pack_id])
+                # Without per-pack lengths the original packs are taken to be padded to pack_max_length.
+                global_length = pack_lengths[original_pack_id] if pack_lengths is not None else pack_max_length
+                if global_length is None:
+                    raise ValueError("pack_lengths or pack_max_length is required for grouped Teacher outputs with SP")
+                global_shape = (labels.shape[0], global_length)
             if uses_topk:
                 teacher_logprobs = torch.zeros(
                     (*global_shape, cast(int, self.target_config.top_k)),
