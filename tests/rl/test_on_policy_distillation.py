@@ -1777,6 +1777,44 @@ class TestTeacherOutputRegroupAndScatter(unittest.TestCase):
                     )
                 self.assertEqual(seen["dummy"], [(expected_local, expected_local)])
 
+    def test_compute_teacher_outputs_grouped_sp_without_pack_lengths_uses_pack_max_length(self) -> None:
+        # 行为:直接调用 grouped 入口而不给 pack_lengths 时,SP 全局缓冲区按 pack_max_length 定形;
+        # 两者都没有才报错。
+        from xtuner.v1.data_proto.sequence_context import SequenceContext
+
+        sp_size, pack_max_length = 16, 64
+        sp_mesh = SimpleNamespace(size=lambda: sp_size, get_local_rank=lambda: 0, get_group=lambda: None)
+        seen: dict[str, list[tuple[int, int]]] = {}
+        manager = self._make_grouped_manager(
+            teachers=[self._make_shard_recorder(seen, "real")], use_real_logprob_config=True
+        )
+        ids = torch.arange(33, dtype=torch.long).unsqueeze(0)
+        pack = TrainTeacherPack(
+            seq_ctx=SequenceContext.from_input_ids((ids,), device="cpu"),
+            shifted_labels=ids.clone(),
+            sample_indices=(0,),
+            sample_lengths=(33,),
+        )
+        loss_ctx = self._make_loss_ctx_stub(pack_max_length // sp_size)
+        with self._patch_cpu_teacher_runtime(manager, sp_size=sp_size):
+            manager.compute_teacher_outputs_grouped(
+                teacher_packs={0: [pack]},
+                loss_ctx_by_pack={(0,): loss_ctx},
+                sample_locations={0: ((0,), 0, 33)},
+                sp_mesh=sp_mesh,
+                pack_max_length=pack_max_length,
+            )
+        self.assertEqual(seen["real"], [(3, 3)])
+        self.assertEqual(tuple(loss_ctx.loss_kwargs.teacher_logprobs.shape), (1, pack_max_length // sp_size))
+
+        with self.assertRaisesRegex(ValueError, "pack_lengths or pack_max_length is required"):
+            manager.compute_teacher_outputs_grouped(
+                teacher_packs={0: []},
+                loss_ctx_by_pack={(0,): loss_ctx},
+                sample_locations={},
+                sp_mesh=sp_mesh,
+            )
+
     def test_compute_teacher_outputs_for_batch_dynamic_pad_262k_sp_and_dummy(self) -> None:
         # 行为:262K 槽位下真实 TrainBatch 仅按真实长度物化(real_len=19),经真实 SP=16 与 TopKLogProbConfig
         # 切分(shard=2, cu_seq_lens=[0,10,19,32])并 scatter 回 262K Student 分片;缺包 Teacher 走 dummy=128(shard=8)。
