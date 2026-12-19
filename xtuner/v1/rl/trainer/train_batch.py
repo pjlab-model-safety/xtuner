@@ -19,7 +19,7 @@ from xtuner.v1.data_proto.sequence_context import SequenceContext
 from xtuner.v1.model.compose.base import BaseComposeConfig
 from xtuner.v1.train.sp_batch_broadcast import broadcast_batch
 
-from .pack import RankPlan, TokenBatchProto
+from .pack import RankPlan, TokenBatchProto, check_pack_align, pack_capacity
 
 
 if TYPE_CHECKING:
@@ -74,6 +74,8 @@ class TrainBatch:
         attrs (TrainBatchAttr): Batch-level attributes shared by all workers.
         teacher_adapter (DistillationTrainerAdapter): Rollout teacher target adapter.
         pack_max_length (int): Token capacity of one pack.
+        pack_align (int | None): Tail alignment of one pack; the pack is padded to
+            :func:`~xtuner.v1.rl.trainer.pack.pack_capacity`. Defaults to None.
         model_cfg (TransformerConfig | BaseComposeConfig): Model config used for
             routed-expert padding.
         teacher_loss_keys (list[str]): Extra loss fields required on every pack.
@@ -89,6 +91,7 @@ class TrainBatch:
         teacher_adapter: DistillationTrainerAdapter,
         *,
         pack_max_length: int,
+        pack_align: int | None = None,
         model_cfg: TransformerConfig | BaseComposeConfig,
         teacher_loss_keys: list[str],
         distillation_config: DistillationConfig | None,
@@ -96,6 +99,8 @@ class TrainBatch:
         self.plan = rank_plan
         self.attrs = attrs
         self.pack_max_length = pack_max_length
+        check_pack_align(pack_align, pack_max_length)
+        self.pack_align = pack_align
         self.model_cfg = model_cfg
         self.teacher_loss_keys = teacher_loss_keys
         self.distillation_config = distillation_config
@@ -118,8 +123,9 @@ class TrainBatch:
         Args:
             indices (tuple[int, ...]): Local sample indices of the pack.
             pad_to (int | None): Optional packed length target within
-                ``[sum(lengths), pack_max_length]``. Defaults to ``self.pack_max_length``.
-                For an empty pack, ``pad_to=0`` is clamped to ``1``.
+                ``[sum(lengths), pack_max_length]``, used as given. Defaults to the pack capacity:
+                ``self.pack_max_length``, or with ``self.pack_align`` the smallest multiple of it
+                that holds the pack. For an empty pack, ``pad_to=0`` is clamped to ``1``.
 
         Returns:
             FullPack: The packed CPU sequence context and loss fields.
@@ -129,7 +135,10 @@ class TrainBatch:
         total_tokens = sum(lengths)
         if total_tokens > self.pack_max_length:
             raise ValueError(f"Pack tokens {total_tokens} exceed pack_max_length {self.pack_max_length}")
-        target_length = self.pack_max_length if pad_to is None else pad_to
+        if pad_to is None:
+            target_length = pack_capacity(total_tokens, self.pack_max_length, self.pack_align)
+        else:
+            target_length = pad_to
         if type(target_length) is not int:
             raise ValueError(f"pad_to must be an int, got {type(target_length).__name__} ({target_length!r})")
         if target_length < total_tokens or target_length > self.pack_max_length:
@@ -639,7 +648,6 @@ def resolve_pack_refs(
     seq_ctx: SequenceContext,
     *,
     model_cfg: TransformerConfig | BaseComposeConfig,
-    pack_max_length: int,
     sp_mesh: DeviceMesh | None = None,
 ) -> None:
     """Materialize multimodal and routed-expert refs of one pack on CPU.
@@ -656,7 +664,6 @@ def resolve_pack_refs(
     Args:
         seq_ctx (SequenceContext): Packed CPU context whose refs are resolved.
         model_cfg (TransformerConfig | BaseComposeConfig): Model config.
-        pack_max_length (int): Pack capacity for dummy routed-expert padding.
         sp_mesh (DeviceMesh | None): Optional sequence-parallel mesh. When
             provided with ``size() > 1``, only this rank's shard is resolved.
 
@@ -695,8 +702,9 @@ def resolve_pack_refs(
         assert isinstance(rollout_routed_experts, torch.Tensor), (
             f"padding experts should be a dummy tensor, but got {type(rollout_routed_experts)}"
         )
-        total_len = pack_max_length
-        entries = (pack_max_length,)
+        assert seq_ctx.input_ids is not None
+        total_len = seq_ctx.input_ids.size(1)
+        entries = (total_len,)
 
     resolved_refs = ray.get(pending_refs) if pending_refs else []
     if sp_mesh is not None and sp_mesh.size() > 1:
