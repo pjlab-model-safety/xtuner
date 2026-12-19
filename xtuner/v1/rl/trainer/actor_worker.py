@@ -270,12 +270,7 @@ class ActorWorker(RoleWorker):
         return {"mtp_grad_parameter_coverage": present_grad_count / len(self._mtp_trainable_parameters)}
 
     def _resolve_refs(self, seq_ctx: SequenceContext) -> None:
-        resolve_pack_refs(
-            seq_ctx,
-            model_cfg=self.config.model_cfg,
-            pack_max_length=self.config.pack_max_length,
-            sp_mesh=self.sp_mesh,
-        )
+        resolve_pack_refs(seq_ctx, model_cfg=self.config.model_cfg, sp_mesh=self.sp_mesh)
 
     def _forward_ref_logprobs(self, seq_ctx: SequenceContext, shifted_labels: torch.Tensor) -> torch.Tensor:
         assert self._has_ref

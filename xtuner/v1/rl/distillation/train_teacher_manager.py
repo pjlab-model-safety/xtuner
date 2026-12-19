@@ -279,12 +279,15 @@ class TrainTeacherManager:
         # sample_locations: sample id -> (original pack sample ids, start, end
         # token offsets) for scattering outputs back.
         sample_locations: dict[int, tuple[tuple[int, ...], int, int]] = {}
+        # pack_lengths: original pack id -> its padded token length.
+        pack_lengths: dict[tuple[int, ...], int] = {}
 
         # Step 1 only reads CPU teacher_indices and lengths; materialize directly
         # without resolving pixel_values or rollout_routed_experts ObjectRefs.
         for indices in pack_indices:
             full_pack = batch.materialize(tuple(indices))
             loss_ctx_by_pack[full_pack.indices] = build_loss_ctx(full_pack)
+            pack_lengths[full_pack.indices] = full_pack.full_data["shifted_labels"].shape[1]
             teacher_indices = full_pack.full_data["teacher_indices"]
             offset = 0
             for sample_index, sample_length in zip(full_pack.indices, full_pack.lengths):
@@ -351,6 +354,7 @@ class TrainTeacherManager:
             sample_locations,
             sp_mesh=sp_mesh,
             pack_max_length=pack_max_length,
+            pack_lengths=pack_lengths,
         )
 
     @torch.no_grad()
@@ -362,6 +366,7 @@ class TrainTeacherManager:
         *,
         sp_mesh=None,
         pack_max_length: int | None = None,
+        pack_lengths: dict[tuple[int, ...], int] | None = None,
     ) -> TrainTeacherTimings:
         """Run Teacher-specific logical packs and scatter results to source
         packs.
@@ -384,9 +389,9 @@ class TrainTeacherManager:
             labels = cast(Any, ctx.loss_kwargs).shifted_labels
             global_shape = (labels.shape[0], labels.shape[1])
             if sp_enabled:
-                if pack_max_length is None:
-                    raise ValueError("pack_max_length is required for grouped Teacher outputs with SP")
-                global_shape = (labels.shape[0], pack_max_length)
+                if pack_lengths is None:
+                    raise ValueError("pack_lengths is required for grouped Teacher outputs with SP")
+                global_shape = (labels.shape[0], pack_lengths[original_pack_id])
             if uses_topk:
                 teacher_logprobs = torch.zeros(
                     (*global_shape, cast(int, self.target_config.top_k)),
