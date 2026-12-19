@@ -76,6 +76,7 @@ def _make_batch(
     *,
     distillation_config: DistillationConfig | None = None,
     pack_max_length: int | None = None,
+    pack_align: int | None = None,
     use_3d: bool = False,
     pack_loss_keys: list[str] | None = None,
     has_routed_experts: bool = False,
@@ -93,6 +94,7 @@ def _make_batch(
         attr,  # type: ignore[arg-type]
         DistillationTrainerAdapter(distillation_config),
         pack_max_length=pack_max_length,
+        pack_align=pack_align,
         model_cfg=config.model_cfg,  # type: ignore[arg-type]
         teacher_loss_keys=_teacher_loss_keys(distillation_config),
         distillation_config=distillation_config,
@@ -452,6 +454,32 @@ class TestTrainBatchPack(unittest.TestCase):
 
         with self.assertRaisesRegex(ValueError, "rollout_logprobs"):
             batch.materialize((0, 1))
+
+    def test_pack_align_pads_to_the_nearest_multiple(self):
+        first = _make_state(uid=1, response_ids=[20, 21], logprobs=[0.1, 0.2])
+        second = _make_state(uid=2, prompt_ids=[30, 31], response_ids=[40], logprobs=[-0.3])
+
+        batch = _make_batch([first, second], [1.0, 2.0], pack_max_length=16, pack_align=4)
+        pack = batch.materialize((0, 1))
+        seq_ctx = pack.full_data["seq_ctx"]
+
+        self.assertEqual(seq_ctx.input_ids.shape[1], 8)
+        self.assertEqual(seq_ctx.num_padding, 8 - 6)
+        self.assertTrue(torch.all(pack.full_data["shifted_labels"][0, 6:] == -100))
+        self.assertTrue(torch.all(pack.full_data["advantages"][0, 6:] == 0))
+
+    def test_pack_align_empty_pack_takes_one_multiple(self):
+        batch = _make_batch([], pack_max_length=16, pack_align=4, has_routed_experts=True)
+
+        pack = batch.materialize(())
+
+        self.assertEqual(pack.full_data["seq_ctx"].input_ids.shape[1], 4)
+        self.assertEqual(pack.full_data["seq_ctx"].num_padding, 4)
+        self.assertEqual(tuple(pack.full_data["seq_ctx"].rollout_routed_experts[0].shape), (4, 1, 1))
+
+    def test_pack_align_must_divide_pack_max_length(self):
+        with self.assertRaisesRegex(ValueError, "must divide pack_max_length"):
+            _make_batch([], pack_max_length=16, pack_align=6)
 
     def test_oversize_pack_raises(self):
         long_ids = list(range(100, 120))
