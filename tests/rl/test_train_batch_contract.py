@@ -413,7 +413,12 @@ class TestPackPlanDispatch(unittest.TestCase):
         for state, length in zip(states, [6, 4, 7, 3, 8]):
             state.num_tokens = length
         config = SimpleNamespace(
-            optimizer_steps=2, pack_strategy="legacy", pack_seed=None, pack_extra_buffer_size=1000
+            optimizer_steps=2,
+            pack_strategy="legacy",
+            pack_seed=None,
+            pack_extra_buffer_size=1000,
+            pack_align=None,
+            pack_order="plan",
         )
         with patch("xtuner.v1.rl.trainer.pack.XTUNER_DETERMINISTIC", True):
             plan = controller._build_pack_plan(states, 10, config, 2)
