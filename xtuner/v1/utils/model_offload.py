@@ -1,6 +1,8 @@
-"""CPU model destinations with bounded pinned storage, retaining Module/FSDP
-move hooks."""
+"""Device moves that retain Module/FSDP move hooks and bound pinned CPU storage."""
 
+import weakref
+from collections.abc import Iterator
+from contextlib import contextmanager
 from typing import Any
 
 import torch
@@ -95,4 +97,40 @@ def offload_to_pinned_cpu(module: nn.Module) -> None:
             fsdp_params[identity]._sharded_param_data = padded[identity]
         return target
 
-    module._apply(convert)
+    with swap_traced_parameters():
+        module._apply(convert)
+
+
+_swap_tensors = torch.utils.swap_tensors
+
+
+def _swap_tensors_of_traced(t1: torch.Tensor, t2: torch.Tensor) -> None:
+    getweakrefs = weakref.getweakrefs
+    setattr(weakref, "getweakrefs", lambda tensor: [] if tensor is t1 or tensor is t2 else getweakrefs(tensor))
+    try:
+        _swap_tensors(t1, t2)
+    finally:
+        setattr(weakref, "getweakrefs", getweakrefs)
+
+
+@contextmanager
+def swap_traced_parameters() -> Iterator[None]:
+    """Let Module._apply swap parameters that torch.compile has traced.
+
+    Dynamo's fake tensor conversion keeps a weak reference to every parameter it
+    traces (pytorch/pytorch#170770). Module._apply moves DTensor parameters with
+    torch.utils.swap_tensors, which refuses tensors holding weak references, so
+    moving a compiled model fails with "_apply(): Couldn't swap ...". A device move
+    keeps the shape, stride and dtype the traced memo records and keeps the
+    parameter object, so the weakref guard is dropped for the tensors being
+    swapped; other guards of swap_tensors stay in force.
+
+    Yields:
+        None: While the context is active, Module._apply and FSDP move hooks
+            can swap traced parameters.
+    """
+    setattr(torch.utils, "swap_tensors", _swap_tensors_of_traced)
+    try:
+        yield
+    finally:
+        setattr(torch.utils, "swap_tensors", _swap_tensors)
