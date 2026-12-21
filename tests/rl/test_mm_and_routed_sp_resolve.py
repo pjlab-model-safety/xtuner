@@ -303,7 +303,7 @@ def _sp_resolve_worker(rank: int, world_size: int, store_file: str) -> None:
         ctx_pack = _make_seq_ctx(2, pixel_values=[ref_pix], rollout_routed_experts=[ref_r0])
         cfg = SimpleNamespace(n_routed_experts=65536, num_hidden_layers=2, num_experts_per_tok=2)
         with patch("xtuner.v1.rl.trainer.train_batch.ray.get", side_effect=fake_ray_get):
-            resolve_pack_refs(ctx_pack, model_cfg=cfg, pack_max_length=2, sp_mesh=sp_mesh)
+            resolve_pack_refs(ctx_pack, model_cfg=cfg, sp_mesh=sp_mesh)
         assert mm_ray_get_calls == (3 if sp_rank == 0 else 0)
         assert ctx_pack.pixel_values.equal(pix)
         assert ctx_pack.rollout_routed_experts.equal(torch.from_numpy(r0[sp_rank : sp_rank + 1]))
