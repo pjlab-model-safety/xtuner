@@ -38,6 +38,16 @@ def get_device() -> str:
     return _DEVICE
 
 
+def empty_host_cache() -> None:
+    """Return the pinned host blocks that the caching host allocator still holds for freed tensors.
+
+    Live pinned tensors (offloaded models, swap optimizer states) are untouched; the next pinned
+    allocation pays for pinning again.
+    """
+    if get_device() == "cuda":
+        torch._C._host_emptyCache()  # type: ignore[attr-defined]
+
+
 def get_torch_device_module():
     device = get_device()
     if device == "cuda":

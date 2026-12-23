@@ -22,7 +22,7 @@ import tempfile
 import unittest
 from pathlib import Path
 from types import SimpleNamespace
-from unittest.mock import MagicMock, call, patch
+from unittest.mock import DEFAULT, MagicMock, call, patch
 
 import torch
 import torch.distributed as dist
@@ -477,6 +477,9 @@ class TestResidencyAndGuards(unittest.TestCase):
         cache_patch = patch("xtuner.v1.rl.trainer.worker.DEVICE_MODULE")
         self.empty_cache = cache_patch.start().empty_cache
         self.addCleanup(cache_patch.stop)
+        host_patch = patch("xtuner.v1.rl.trainer.worker.empty_host_cache")
+        self.empty_host_cache = host_patch.start()
+        self.addCleanup(host_patch.stop)
 
     def _worker(self):
         worker = TrainingWorker.__new__(TrainingWorker)
@@ -484,7 +487,7 @@ class TestResidencyAndGuards(unittest.TestCase):
         worker.critic = _FakeRole("critic", model=False, optimizer=False)
         return worker
 
-    def test_set_residency_offloads_losers_then_loads_winners(self):
+    def test_set_residency_loads_the_winner_before_offloading_the_loser(self):
         worker = self._worker()
 
         TrainingWorker.set_residency(worker, "critic", "critic")
@@ -494,10 +497,11 @@ class TestResidencyAndGuards(unittest.TestCase):
         self.assertFalse(worker.actor.model_on_device)
         self.assertTrue(worker.critic.optimizer_on_device)
 
-        # Repeating the request re-runs the idempotent onload but never unloads the target.
+        # Repeating the request re-runs only the idempotent optimizer onload and never unloads the
+        # resident target.
         TrainingWorker.set_residency(worker, "critic", "critic")
         self.assertEqual(worker.actor.calls, ["offload_optimizer", "offload_model"])
-        self.assertEqual(worker.critic.calls, ["onload_model", "onload_optimizer", "onload_model", "onload_optimizer"])
+        self.assertEqual(worker.critic.calls, ["onload_model", "onload_optimizer", "onload_optimizer"])
 
         TrainingWorker.set_residency(worker, None, None)
         self.assertEqual(worker.critic.calls[-2:], ["offload_optimizer", "offload_model"])
@@ -509,25 +513,34 @@ class TestResidencyAndGuards(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "not configured"):
             TrainingWorker.set_residency(worker, "critic", "critic")
 
-    def test_cache_released_once_between_role_offloads_and_onloads(self) -> None:
+    def _switch(self, source: str, target: str, host_cache: bool = False):
+        # A full role switch: source model and optimizer on device, target off device, with every
+        # residency call and the device cache release (and optionally the host cache release)
+        # recorded in one event list.
+        worker = self._worker()
+        for name, role in worker._roles().items():
+            role._model_on_device = name == source
+            role._optimizer_on_device = name == source
+        events = MagicMock()
+        for name, method in (
+            (source, "offload_optimizer"),
+            (source, "offload_model"),
+            (target, "onload_model"),
+            (target, "onload_optimizer"),
+        ):
+            role = worker._roles()[name]
+            wrapped = MagicMock(wraps=getattr(role, method))
+            setattr(role, method, wrapped)
+            events.attach_mock(wrapped, method)
+        events.attach_mock(self.empty_cache, "empty_cache")
+        if host_cache:
+            events.attach_mock(self.empty_host_cache, "empty_host_cache")
+        return worker, events
+
+    def test_device_cache_released_before_the_load_and_after_the_offloads(self) -> None:
         for source, target in (("actor", "critic"), ("critic", "actor")):
             with self.subTest(source=source):
-                worker = self._worker()
-                for name, role in worker._roles().items():
-                    role._model_on_device = name == source
-                    role._optimizer_on_device = name == source
-                events = MagicMock()
-                for name, method in (
-                    (source, "offload_optimizer"),
-                    (source, "offload_model"),
-                    (target, "onload_model"),
-                    (target, "onload_optimizer"),
-                ):
-                    role = worker._roles()[name]
-                    wrapped = MagicMock(wraps=getattr(role, method))
-                    setattr(role, method, wrapped)
-                    events.attach_mock(wrapped, method)
-                events.attach_mock(self.empty_cache, "empty_cache")
+                worker, events = self._switch(source, target)
 
                 TrainingWorker.set_residency(worker, target, target)
 
@@ -535,12 +548,67 @@ class TestResidencyAndGuards(unittest.TestCase):
                     events.mock_calls,
                     [
                         call.offload_optimizer(),
-                        call.offload_model(),
                         call.empty_cache(),
                         call.onload_model(),
+                        call.offload_model(),
+                        call.empty_cache(),
                         call.onload_optimizer(),
                     ],
                 )
+
+    def test_incoming_copy_returned_before_the_outgoing_role_pins_its_own(self) -> None:
+        # The caching host allocator keeps freed pinned blocks resident. Pinning the outgoing role's
+        # copy while the incoming role's old copy is still cached holds two copies per rank; with
+        # a 744B pair that exceeded the node limit at the first actor update. Load the incoming
+        # model, return its old copy, then offload the outgoing model.
+        for source, target in (("actor", "critic"), ("critic", "actor")):
+            with self.subTest(source=source):
+                worker, events = self._switch(source, target, host_cache=True)
+                outgoing = worker._roles()[source]
+                incoming = worker._roles()[target]
+                target_on_device_at_offload = []
+
+                def record_target_on_device():
+                    target_on_device_at_offload.append(incoming.model_on_device)
+                    return DEFAULT
+
+                outgoing.offload_model.side_effect = record_target_on_device
+
+                TrainingWorker.set_residency(worker, target, target)
+
+                self.assertEqual(target_on_device_at_offload, [True])
+                self.assertEqual(
+                    events.mock_calls,
+                    [
+                        call.offload_optimizer(),
+                        call.empty_cache(),
+                        call.onload_model(),
+                        call.empty_host_cache(),
+                        call.offload_model(),
+                        call.empty_cache(),
+                        call.onload_optimizer(),
+                    ],
+                )
+
+    def test_host_cache_kept_when_no_model_moves(self) -> None:
+        worker = self._worker()
+        TrainingWorker.set_residency(worker, "actor", "actor")
+        TrainingWorker.set_residency(worker, "actor", "critic")
+        self.assertEqual(worker.critic.calls, ["onload_optimizer"])
+        self.empty_host_cache.assert_not_called()
+
+    def test_fit_returns_the_freed_pinned_blocks_of_its_offloaded_activations(self) -> None:
+        worker = self._worker()
+        batch = object()
+        worker._require_batch = MagicMock(return_value=batch)
+        for role in (worker.actor, worker.critic):
+            role.require_train_residency = MagicMock()
+            role.fit = MagicMock(return_value="logs")
+        self.assertIs(TrainingWorker.actor_fit(worker), "logs")
+        self.assertIs(TrainingWorker.critic_fit(worker), "logs")
+        worker.actor.fit.assert_called_once_with(batch)
+        worker.critic.fit.assert_called_once_with(batch)
+        self.assertEqual(self.empty_host_cache.call_count, 2)
 
     def test_cache_release_only_when_state_actually_offloaded(self) -> None:
         for model, optimizer in ((True, False), (False, True), (True, True), (False, False)):
@@ -554,30 +622,41 @@ class TestResidencyAndGuards(unittest.TestCase):
                 self.assertFalse(worker.actor.model_on_device)
                 self.assertFalse(worker.actor.optimizer_on_device)
 
-    def test_unchanged_and_onload_only_residency_preserve_cache(self) -> None:
+    def test_unchanged_residency_preserves_both_caches(self) -> None:
         worker = self._worker()
         TrainingWorker.set_residency(worker, "actor", "actor")
+        self.assertEqual(worker.actor.calls, ["onload_optimizer"])
         self.empty_cache.assert_not_called()
+        self.empty_host_cache.assert_not_called()
+
+    def test_onload_only_residency_releases_both_caches_once(self) -> None:
+        # Nothing leaves the device, so no release follows the offloads; the load still frees the
+        # device cache first and returns the loaded role's previous host copy.
+        worker = self._worker()
         worker.actor._model_on_device = False
         worker.actor._optimizer_on_device = False
         TrainingWorker.set_residency(worker, "critic", "critic")
-        self.empty_cache.assert_not_called()
+        self.assertEqual(worker.critic.calls, ["onload_model", "onload_optimizer"])
+        self.empty_cache.assert_called_once_with()
+        self.empty_host_cache.assert_called_once_with()
 
-    def test_no_cache_release_when_offload_reports_no_movement(self) -> None:
+    def test_no_release_after_offloads_that_report_no_movement(self) -> None:
         worker = self._worker()
         worker.actor.offload_model = MagicMock(return_value=False)
         worker.actor.offload_optimizer = MagicMock(return_value=False)
         TrainingWorker.set_residency(worker, "critic", "critic")
         worker.actor.offload_model.assert_called_once_with()
         worker.actor.offload_optimizer.assert_called_once_with()
-        self.empty_cache.assert_not_called()
+        self.empty_cache.assert_called_once_with()
+        self.empty_host_cache.assert_called_once_with()
 
     def test_mixed_role_residency_releases_only_offloaded_state(self) -> None:
         worker = self._worker()
         TrainingWorker.set_residency(worker, "actor", "critic")
-        self.assertEqual(worker.actor.calls, ["offload_optimizer", "onload_model"])
+        self.assertEqual(worker.actor.calls, ["offload_optimizer"])
         self.assertEqual(worker.critic.calls, ["onload_optimizer"])
         self.empty_cache.assert_called_once_with()
+        self.empty_host_cache.assert_not_called()
 
     def test_invalid_residency_has_no_side_effects(self) -> None:
         worker = self._worker()
