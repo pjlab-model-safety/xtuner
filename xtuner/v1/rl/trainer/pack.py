@@ -384,8 +384,9 @@ class RLDataPacker:
         Without a patch budget the plan is exactly the configured strategy's plan. With one,
         the strategy plan is built first from real token lengths; every pack whose visual
         patches exceed ``max_patches`` is then split in place (sample order kept) inside its
-        DP rank and optimizer step, and each step is re-aligned across DP ranks by reusing
-        existing empty packs before adding new ones.
+        DP rank and optimizer step, each step is re-aligned across DP ranks by reusing
+        existing empty packs before adding new ones, and ``pack_order`` sorts the step again
+        over the split packs.
 
         Args:
             data_lengths (Sequence[int]): Training token length of every sample.
@@ -403,6 +404,8 @@ class RLDataPacker:
         if patch_counts is not None and max_patches is not None:
             self._check_patch_budget(data_lengths, patch_counts, max_patches)
             packed_plan = self._split_by_patch_budget(packed_plan, patch_counts, max_patches)
+            # Split packs take their parent's slot; order by the lengths that remain.
+            self._order_packs(packed_plan, data_lengths)
             padding_tokens = self._count_padding_tokens(packed_plan, data_lengths)
         ranks: list[RankPlan] = []
         for dp_plan in packed_plan:
