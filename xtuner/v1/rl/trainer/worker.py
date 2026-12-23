@@ -328,29 +328,24 @@ class TrainingWorker(SingleAcceleratorWorker):
         if model_role not in (*roles, None) or optimizer_role not in (*roles, None):
             raise ValueError("Requested role is not configured")
         offloaded = False
-        model_offloaded = False
-        if any(name != model_role and role.model_on_device for name, role in roles.items()):
-            # An offload pins a fresh host copy while the caching host allocator still holds the
-            # freed blocks of the last fit's offloaded activations; return them before it grows.
-            empty_host_cache()
         for name, role in roles.items():
             if name != optimizer_role and role.optimizer_on_device:
                 offloaded = role.offload_optimizer() or offloaded
-            if name != model_role and role.model_on_device:
-                moved = role.offload_model()
-                offloaded = moved or offloaded
-                model_offloaded = moved or model_offloaded
-        if offloaded:
-            # The next role may initialize NCCL resources outside the tensor allocator.
-            # Release the previous role's unused cache before loading the next one.
+        if model_role is not None and not roles[model_role].model_on_device:
+            # Both models fit on the device together, but their pinned host copies do not: load the
+            # incoming role, return its previous copy, and only then let the outgoing role pin one.
+            # The next role may initialize NCCL resources outside the tensor allocator, so the
+            # previous role's unused cache is released before the load.
             DEVICE_MODULE.empty_cache()
-        if model_role is not None:
             roles[model_role].onload_model()
+            empty_host_cache()
+        for name, role in roles.items():
+            if name != model_role and role.model_on_device:
+                offloaded = role.offload_model() or offloaded
+        if offloaded:
+            DEVICE_MODULE.empty_cache()
         if optimizer_role is not None:
             roles[optimizer_role].onload_optimizer()
-        if model_offloaded:
-            # The onloaded role's previous pinned copy was freed into the host cache.
-            empty_host_cache()
 
     def _resident_model_role(self) -> RoleName | None:
         return next((name for name, role in self._roles().items() if role.model_on_device), None)
@@ -523,8 +518,7 @@ class TrainingWorker(SingleAcceleratorWorker):
         optimizer_role = self._resident_optimizer_role()
         try:
             for name, role in self._roles().items():
-                # Export needs only one model, not optimizer state. Offload the
-                # previous role before loading the next full model.
+                # Export needs only one model at a time and no optimizer state.
                 self.set_residency(name, None)
                 role.save_hf(hf_path / name, save_dtype)
         finally:
