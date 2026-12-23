@@ -31,6 +31,7 @@ from xtuner.v1.train.trainer import LoadCheckpointConfig
 from xtuner.v1.utils import (
     XTUNER_DETERMINISTIC,
     ParallelConfigException,
+    empty_host_cache,
     get_device,
     get_logger,
     get_torch_device_module,
@@ -327,11 +328,18 @@ class TrainingWorker(SingleAcceleratorWorker):
         if model_role not in (*roles, None) or optimizer_role not in (*roles, None):
             raise ValueError("Requested role is not configured")
         offloaded = False
+        model_offloaded = False
+        if any(name != model_role and role.model_on_device for name, role in roles.items()):
+            # An offload pins a fresh host copy while the caching host allocator still holds the
+            # freed blocks of the last fit's offloaded activations; return them before it grows.
+            empty_host_cache()
         for name, role in roles.items():
             if name != optimizer_role and role.optimizer_on_device:
                 offloaded = role.offload_optimizer() or offloaded
             if name != model_role and role.model_on_device:
-                offloaded = role.offload_model() or offloaded
+                moved = role.offload_model()
+                offloaded = moved or offloaded
+                model_offloaded = moved or model_offloaded
         if offloaded:
             # The next role may initialize NCCL resources outside the tensor allocator.
             # Release the previous role's unused cache before loading the next one.
@@ -340,6 +348,9 @@ class TrainingWorker(SingleAcceleratorWorker):
             roles[model_role].onload_model()
         if optimizer_role is not None:
             roles[optimizer_role].onload_optimizer()
+        if model_offloaded:
+            # The onloaded role's previous pinned copy was freed into the host cache.
+            empty_host_cache()
 
     def _resident_model_role(self) -> RoleName | None:
         return next((name for name, role in self._roles().items() if role.model_on_device), None)
