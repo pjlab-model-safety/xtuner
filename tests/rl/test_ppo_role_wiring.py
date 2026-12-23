@@ -589,6 +589,19 @@ class TestResidencyAndGuards(unittest.TestCase):
         self.assertEqual(worker.critic.calls, ["onload_optimizer"])
         self.empty_host_cache.assert_not_called()
 
+    def test_fit_returns_the_freed_pinned_blocks_of_its_offloaded_activations(self) -> None:
+        worker = self._worker()
+        batch = object()
+        worker._require_batch = MagicMock(return_value=batch)
+        for role in (worker.actor, worker.critic):
+            role.require_train_residency = MagicMock()
+            role.fit = MagicMock(return_value="logs")
+        self.assertIs(TrainingWorker.actor_fit(worker), "logs")
+        self.assertIs(TrainingWorker.critic_fit(worker), "logs")
+        worker.actor.fit.assert_called_once_with(batch)
+        worker.critic.fit.assert_called_once_with(batch)
+        self.assertEqual(self.empty_host_cache.call_count, 2)
+
     def test_cache_release_only_when_state_actually_offloaded(self) -> None:
         for model, optimizer in ((True, False), (False, True), (True, True), (False, False)):
             with self.subTest(model=model, optimizer=optimizer):

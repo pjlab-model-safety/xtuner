@@ -441,7 +441,10 @@ class TrainingWorker(SingleAcceleratorWorker):
             WorkerLogItem: Actor training metrics.
         """
         self.actor.require_train_residency()
-        return self.actor.fit(self._require_batch())
+        logs = self.actor.fit(self._require_batch())
+        # The fit's offloaded activations outlive it only in the host cache.
+        empty_host_cache()
+        return logs
 
     @ray_method
     def critic_collect_values(self, return_values: bool) -> TokenBatchProto | None:
@@ -483,7 +486,9 @@ class TrainingWorker(SingleAcceleratorWorker):
         if self.critic is None:
             raise RuntimeError("critic role is not configured")
         self.critic.require_train_residency()
-        return self.critic.fit(self._require_batch())
+        logs = self.critic.fit(self._require_batch())
+        empty_host_cache()
+        return logs
 
     @ray_method
     def save(self, checkpoint_path: Path | str, no_save_optimizer: bool = False) -> None:
