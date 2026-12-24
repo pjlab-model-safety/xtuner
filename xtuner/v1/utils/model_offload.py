@@ -10,6 +10,8 @@ from torch import nn
 from torch.distributed.fsdp import FSDPModule
 from torch.distributed.tensor import DTensor
 
+from xtuner.v1.float8.fsdp_utils import WeightWithDynamicTilewiseFloat8CastTensor
+
 from .pinned_memory import allocate_pinned_like
 
 
@@ -53,21 +55,19 @@ def offload_to_pinned_cpu(module: nn.Module) -> None:
     selected: list[tuple[int, torch.Tensor, torch.Tensor]] = []
     for identity, tensor in tensors.items():
         local = tensor._local_tensor if isinstance(tensor, DTensor) else tensor
-        if (
-            local.device.type != "cuda"
-            or type(local) not in (torch.Tensor, nn.Parameter)
-            or local.layout != torch.strided
-            or local.is_quantized
-        ):
-            continue
         fsdp_param = fsdp_params.get(identity)
-        # FSDP retains a padded backing even for empty/uneven local shards. Allocate/copy that backing,
-        # not just the visible shard, so reset_sharded_param cannot allocate a second, unpooled CPU copy.
-        source = (
-            fsdp_param._sharded_param_data.view(fsdp_param.padded_sharded_param_size)
-            if fsdp_param is not None
-            else local
-        )
+        tilewise = type(local) is WeightWithDynamicTilewiseFloat8CastTensor
+        source = local._tensor if tilewise else local
+        if not _is_plain_cuda_tensor(source):
+            continue
+        if fsdp_param is not None:
+            if tilewise:
+                # FSDP rebuilds wrapper backing from the local view and re-pads uneven shards outside the pool.
+                if local.shape != fsdp_param.padded_sharded_param_size:
+                    continue
+            else:
+                # Plain shards must retain their padded backing, even when the visible slice is empty.
+                source = fsdp_param._sharded_param_data.view(fsdp_param.padded_sharded_param_size)
         sources.append(source)
         selected.append((identity, tensor, local))
 
@@ -78,7 +78,10 @@ def offload_to_pinned_cpu(module: nn.Module) -> None:
         for (identity, tensor, local), destination in zip(selected, destinations):
             fsdp_param = fsdp_params.get(identity)
             view = destination
-            if fsdp_param is not None:
+            if type(local) is WeightWithDynamicTilewiseFloat8CastTensor:
+                # Match the wrapper's _to_copy: dynamic scales and cast weights are recomputed on device.
+                view = WeightWithDynamicTilewiseFloat8CastTensor(destination, local._dtype, local._ori_shape)
+            elif fsdp_param is not None:
                 padded[identity] = destination.view(-1)
                 dim = fsdp_param.fsdp_placement.dim
                 view = destination.narrow(dim, 0, local.shape[dim])
@@ -134,3 +137,16 @@ def swap_traced_parameters() -> Iterator[None]:
         yield
     finally:
         setattr(torch.utils, "swap_tensors", _swap_tensors)
+
+
+def _is_cuda_tensor(tensor: torch.Tensor) -> bool:
+    return tensor.device.type == "cuda"
+
+
+def _is_plain_cuda_tensor(tensor: torch.Tensor) -> bool:
+    return (
+        _is_cuda_tensor(tensor)
+        and type(tensor) in (torch.Tensor, nn.Parameter)
+        and tensor.layout == torch.strided
+        and not tensor.is_quantized
+    )
