@@ -40,6 +40,7 @@ from xtuner.v1.utils import (
 )
 from xtuner.v1.utils.dist_utils import get_device_mesh
 from xtuner.v1.utils.nccl_process_group import resume_nccl_process_groups, suspend_nccl_process_groups
+from xtuner.v1.utils.stall_probe import StallProbe, watched
 
 from .actor_worker import ActorWorker
 from .critic_worker import CriticWorker, CriticWorkerConfig
@@ -247,6 +248,8 @@ class TrainingWorker(SingleAcceleratorWorker):
     facts; they receive the batch as an argument and never read a host cache.
     """
 
+    stall_probe: StallProbe | None = None
+
     def __init__(
         self,
         worker_cfg: WorkerConfig,
@@ -268,6 +271,9 @@ class TrainingWorker(SingleAcceleratorWorker):
             self.logger = get_logger(log_dir=self.log_dir, tag="TrainingWorker")
         else:
             self.logger = get_logger()
+        self.stall_probe = StallProbe.maybe_start(
+            emit=self.logger.error, directory=self.log_dir, name=f"rank{self.rank}"
+        )
 
         self._set_deterministic()
         self._set_random_seed(worker_cfg.seed)
@@ -313,6 +319,7 @@ class TrainingWorker(SingleAcceleratorWorker):
     def _roles(self) -> dict[RoleName, Any]:
         return {role.role_name: role for role in (self.actor, self.critic) if role is not None}
 
+    @watched
     @ray_method
     def set_residency(self, model_role: RoleName | None, optimizer_role: RoleName | None) -> None:
         """Make the requested roles resident and every other role offloaded.
@@ -428,6 +435,7 @@ class TrainingWorker(SingleAcceleratorWorker):
         """
         self._require_batch().set_ppo_targets(*payload)
 
+    @watched
     @ray_method
     def actor_fit(self) -> WorkerLogItem:
         """Train the actor on the installed batch.
@@ -441,6 +449,7 @@ class TrainingWorker(SingleAcceleratorWorker):
         empty_host_cache()
         return logs
 
+    @watched
     @ray_method
     def critic_collect_values(self, return_values: bool) -> TokenBatchProto | None:
         """Forward the critic over the installed batch.
@@ -456,6 +465,7 @@ class TrainingWorker(SingleAcceleratorWorker):
         self.critic.require_model_residency()
         return self.critic.collect_values(self._require_batch(), return_values=return_values)
 
+    @watched
     @ray_method
     def critic_compute_segment_targets(self, estimator: TokenAdvantageEstimator, contribute: bool) -> TokenStats:
         """Compute and set segment GAE targets on the installed batch.
@@ -471,6 +481,7 @@ class TrainingWorker(SingleAcceleratorWorker):
             raise RuntimeError("critic role is not configured")
         return self.critic.compute_segment_targets(self._require_batch(), estimator, contribute=contribute)
 
+    @watched
     @ray_method
     def critic_fit(self) -> WorkerLogItem:
         """Train the critic on the installed batch.
@@ -509,6 +520,7 @@ class TrainingWorker(SingleAcceleratorWorker):
             role.resume(resume_from / name, load_checkpoint_cfg)
         self.actor.resume_sft_state(resume_from)
 
+    @watched
     @ray_method
     def save_hf(self, hf_dir: str, save_dtype: torch.dtype = torch.bfloat16) -> None:
         """Save every configured role in Hugging Face format under
@@ -600,6 +612,7 @@ class TrainingWorker(SingleAcceleratorWorker):
     def bind_rollout_weight_update(self, *args, **kwargs):
         return self.actor.update_weighter.bind_rollout_weight_update(*args, **kwargs)
 
+    @watched
     @ray_method
     def weight_update(self, **kwargs):
         # Weight sync only needs the actor model.
