@@ -1084,7 +1084,7 @@ class TestTeacherOutputRegroupAndScatter(unittest.TestCase):
                         {(0, 1): loss_ctx},
                         sample_locations,
                         sp_mesh=None,
-                        pack_max_length=6,
+                        pack_lengths={(0, 1): 6},
                     )
 
                 self.assertEqual(grad_states, [False, False])
@@ -1111,7 +1111,7 @@ class TestTeacherOutputRegroupAndScatter(unittest.TestCase):
         for mode, top_k in [("sampled_token", None), ("topk", 2)]:
             for sp_rank in (0, 1):
                 with self.subTest(mode=mode, sp_rank=sp_rank):
-                    # Original pack (0, 1) has pack_max_length=8 (each SP rank owns 4 tokens):
+                    # Original pack (0, 1) is padded to 8 tokens (each SP rank owns 4 tokens):
                     # sample 0 -> teacher 0, len 3 at [0:3] -> values [10, 11, 12]
                     # sample 1 -> teacher 1, len 3 at [3:6] -> values [20, 21, 22]
                     # tail padding at [6:8] -> 0
@@ -1167,7 +1167,7 @@ class TestTeacherOutputRegroupAndScatter(unittest.TestCase):
                     )
                     loss_ctx = SimpleNamespace(
                         loss_kwargs=SimpleNamespace(
-                            # Local SP shard has length 4, global pack_max_length is 8.
+                            # Local SP shard has length 4, global padded length is 8.
                             shifted_labels=torch.zeros((1, 4), dtype=torch.long),
                             teacher_logprobs=None,
                             target_token_ids=None,
@@ -1207,7 +1207,7 @@ class TestTeacherOutputRegroupAndScatter(unittest.TestCase):
                             {(0, 1): loss_ctx},
                             sample_locations,
                             sp_mesh=sp_mesh,
-                            pack_max_length=8,
+                            pack_lengths={(0, 1): 8},
                         )
 
                     expected_global_lp = torch.tensor([[10.0, 11.0, 12.0, 20.0, 21.0, 22.0, 0.0, 0.0]])
@@ -1297,7 +1297,7 @@ class TestTeacherOutputRegroupAndScatter(unittest.TestCase):
                 {(0,): loss_ctx},
                 {0: ((0,), 0, 2)},
                 sp_mesh=sp_mesh,
-                pack_max_length=4,
+                pack_lengths={(0,): 4},
             )
 
         self.assertEqual(called_teachers, [0, 2])
@@ -1314,6 +1314,7 @@ class TestTeacherOutputRegroupAndScatter(unittest.TestCase):
             lengths=(2, 3),
             full_data={
                 "teacher_indices": torch.tensor([[1, 1, 0, 0, 0, -1]], dtype=torch.long),
+                "shifted_labels": torch.zeros((1, 6), dtype=torch.long),
             },
         )
         regrouped_by_chunk = {
@@ -1347,11 +1348,14 @@ class TestTeacherOutputRegroupAndScatter(unittest.TestCase):
         batch = MagicMock()
         batch.materialize.side_effect = _fake_materialize
 
-        def fake_grouped(teacher_packs, loss_ctx_by_pack, sample_locations, *, sp_mesh=None, pack_max_length=None):
+        def fake_grouped(
+            teacher_packs, loss_ctx_by_pack, sample_locations, *, sp_mesh=None, pack_max_length=None, pack_lengths=None
+        ):
             captured["materialize_calls_before_step3"] = [call.args[0] for call in batch.materialize.call_args_list]
             captured["teacher_packs"] = {k: list(v) for k, v in teacher_packs.items()}
             captured["loss_ctx_by_pack"] = dict(loss_ctx_by_pack)
             captured["sample_locations"] = dict(sample_locations)
+            captured["pack_lengths"] = dict(pack_lengths or {})
             return TrainTeacherTimings()
 
         loss_ctx_by_pack: dict[tuple[int, ...], Any] = {}
@@ -1367,6 +1371,7 @@ class TestTeacherOutputRegroupAndScatter(unittest.TestCase):
 
         self.assertEqual(captured["materialize_calls_before_step3"], [(0, 1)])
         self.assertEqual(captured["sample_locations"], {0: ((0, 1), 0, 2), 1: ((0, 1), 2, 5)})
+        self.assertEqual(captured["pack_lengths"], {(0, 1): 6})
         self.assertEqual(list(captured["loss_ctx_by_pack"].keys()), [(0, 1)])
         materialized_0 = [entry() for entry in captured["teacher_packs"][0]]
         materialized_1 = [entry() for entry in captured["teacher_packs"][1]]
@@ -1563,7 +1568,7 @@ class TestTeacherOutputRegroupAndScatter(unittest.TestCase):
                     student_pack = batch.materialize((0, 1)).full_data["seq_ctx"]
                     self.assertEqual(student_pack.pixel_values, [px_ref_1])
                     self.assertEqual(student_pack.rollout_routed_experts[:2], [exp_ref_0, exp_ref_1])
-                    resolve_pack_refs(student_pack, model_cfg=model_cfg, pack_max_length=8)
+                    resolve_pack_refs(student_pack, model_cfg=model_cfg)
                 torch.testing.assert_close(student_pack.pixel_values, torch.as_tensor(px_1))
                 torch.testing.assert_close(student_pack.rollout_routed_experts[:3], torch.as_tensor(exp_0))
                 torch.testing.assert_close(student_pack.rollout_routed_experts[3:6], torch.as_tensor(exp_1))
@@ -1907,6 +1912,44 @@ class TestTeacherOutputRegroupAndScatter(unittest.TestCase):
                         pack_max_length=pack_max_length,
                     )
                 self.assertEqual(seen["dummy"], [(expected_local, expected_local)])
+
+    def test_compute_teacher_outputs_grouped_sp_without_pack_lengths_uses_pack_max_length(self) -> None:
+        # 行为:直接调用 grouped 入口而不给 pack_lengths 时,SP 全局缓冲区按 pack_max_length 定形;
+        # 两者都没有才报错。
+        from xtuner.v1.data_proto.sequence_context import SequenceContext
+
+        sp_size, pack_max_length = 16, 64
+        sp_mesh = SimpleNamespace(size=lambda: sp_size, get_local_rank=lambda: 0, get_group=lambda: None)
+        seen: dict[str, list[tuple[int, int]]] = {}
+        manager = self._make_grouped_manager(
+            teachers=[self._make_shard_recorder(seen, "real")], use_real_logprob_config=True
+        )
+        ids = torch.arange(33, dtype=torch.long).unsqueeze(0)
+        pack = TrainTeacherPack(
+            seq_ctx=SequenceContext.from_input_ids((ids,), device="cpu"),
+            shifted_labels=ids.clone(),
+            sample_indices=(0,),
+            sample_lengths=(33,),
+        )
+        loss_ctx = self._make_loss_ctx_stub(pack_max_length // sp_size)
+        with self._patch_cpu_teacher_runtime(manager, sp_size=sp_size):
+            manager.compute_teacher_outputs_grouped(
+                teacher_packs={0: [pack]},
+                loss_ctx_by_pack={(0,): loss_ctx},
+                sample_locations={0: ((0,), 0, 33)},
+                sp_mesh=sp_mesh,
+                pack_max_length=pack_max_length,
+            )
+        self.assertEqual(seen["real"], [(3, 3)])
+        self.assertEqual(tuple(loss_ctx.loss_kwargs.teacher_logprobs.shape), (1, pack_max_length // sp_size))
+
+        with self.assertRaisesRegex(ValueError, "pack_lengths or pack_max_length is required"):
+            manager.compute_teacher_outputs_grouped(
+                teacher_packs={0: []},
+                loss_ctx_by_pack={(0,): loss_ctx},
+                sample_locations={},
+                sp_mesh=sp_mesh,
+            )
 
     def test_compute_teacher_outputs_for_batch_dynamic_pad_262k_sp_and_dummy(self) -> None:
         # 行为:262K 槽位下真实 TrainBatch 仅按真实长度物化(real_len=19),经真实 SP=16 与 TopKLogProbConfig
