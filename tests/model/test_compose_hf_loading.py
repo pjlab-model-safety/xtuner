@@ -5,11 +5,37 @@ Coverage map:
   - test_materialize_prepared_hf_forwards_device_to_every_submodel
 """
 
+from pathlib import Path
 from types import SimpleNamespace
 from unittest import TestCase
-from unittest.mock import MagicMock
+from unittest.mock import MagicMock, patch
 
+import torch
+
+from transformers.utils.hub import get_checkpoint_shard_files
+from xtuner.v1.model.base import BaseModel
 from xtuner.v1.model.compose.base import BaseComposeModel
+
+
+class TestHFShardIndex:
+    def test_transformers_reads_module_and_merged_indexes(self, tmp_path: Path) -> None:
+        module = MagicMock()
+        expected = {}
+
+        def save(path: Path, dtype: torch.dtype, prefix: str) -> None:
+            weights = {prefix: f"{prefix}.safetensors"}
+            BaseModel._write_hf_index_and_config(module, path, weights)
+            _, metadata = get_checkpoint_shard_files(str(path), str(path / "model.safetensors.index.json"))
+            assert metadata["weight_map"] == weights
+            expected.update(weights)
+
+        module.save_hf.side_effect = save
+        compose = SimpleNamespace(language_model=module, vision_tower=module, multi_modal_projector=module)
+        with patch("torch.distributed.get_rank", return_value=0), patch("torch.distributed.barrier"):
+            BaseComposeModel.save_hf(compose, tmp_path)  # type: ignore[arg-type]
+        _, metadata = get_checkpoint_shard_files(str(tmp_path), str(tmp_path / "model.safetensors.index.json"))
+        assert len(expected) == 3
+        assert metadata["weight_map"] == expected
 
 
 class TestComposeHFLoading(TestCase):
