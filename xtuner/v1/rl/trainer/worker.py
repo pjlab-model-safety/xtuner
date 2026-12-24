@@ -12,7 +12,6 @@ import torch.distributed as dist
 from mmengine.runner import set_random_seed
 from pydantic import BaseModel, ConfigDict, Field
 from ray.actor import ActorClass, ActorProxy
-from torch.distributed.device_mesh import init_device_mesh
 from typing_extensions import NotRequired
 
 from xtuner.v1.config.fsdp import FSDPConfig
@@ -39,6 +38,7 @@ from xtuner.v1.utils import (
     ray_method,
     set_deterministic,
 )
+from xtuner.v1.utils.dist_utils import get_device_mesh
 from xtuner.v1.utils.nccl_process_group import resume_nccl_process_groups, suspend_nccl_process_groups
 
 from .actor_worker import ActorWorker
@@ -688,7 +688,7 @@ class TrainingWorker(SingleAcceleratorWorker):
 
         device = str(DEVICE) if not self.config.fsdp_cfg.cpu_offload else "cpu"
 
-        data_mesh = init_device_mesh(
+        data_mesh = get_device_mesh(
             device,
             (dp_size, sp_size),
             mesh_dim_names=("dp", "sp"),

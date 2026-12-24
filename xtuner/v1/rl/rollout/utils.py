@@ -1,6 +1,7 @@
 import asyncio
 import time
 from collections import OrderedDict
+from collections.abc import Sequence
 from typing import TYPE_CHECKING, Any, Optional
 from uuid import uuid4
 
@@ -12,9 +13,11 @@ from xtuner.v1.data_proto.rl_data import RolloutState, Status
 from xtuner.v1.rl.utils import free_object_refs
 from xtuner.v1.utils import get_logger
 
+from .session_routing import backend_host
+
 
 if TYPE_CHECKING:
-    from .worker_registry import RolloutWorkerRegistry
+    from .worker_registry import RolloutWorkerRegistry, WorkerSnapshot
 
 logger = get_logger()
 
@@ -26,6 +29,37 @@ __all__ = [
     "PartialRolloutHandler",
     "SessionRouter",
 ]
+
+
+async def fetch_lmdeploy_routes(client: Any, key: str) -> np.ndarray:
+    """Claim once.
+
+    Only a subsequent request may look up a replacement directory.
+    """
+    store = client._lmdeploy_actor
+    if store is None:
+        store = ray.get_actor("shared_store", namespace="lmdeploy")
+        client._lmdeploy_actor = store
+
+    try:
+        # Select the protocol before claiming: both operations consume the key.
+        if not hasattr(store, "take_ref"):
+            return np.asarray(await store.get.remote(key))
+        ref, rows = await store.take_ref.remote(key)
+    except ray.exceptions.ActorDiedError:
+        # A late failure must not invalidate a newer handle.
+        if client._lmdeploy_actor is store:
+            client._lmdeploy_actor = None
+        raise
+
+    # The claim succeeded. Owner failures must not invalidate the directory.
+    routes = np.asarray(await ref)
+    if not 0 <= rows <= len(routes):
+        free_object_refs([ref])
+        raise ValueError(
+            f"Invalid routed expert row count: rows={rows}, available_rows={len(routes)}, routes_ref={ref!r}"
+        )
+    return routes[:rows]
 
 
 def format_response_body_preview(response: Any, limit: int = 512) -> str:
@@ -75,6 +109,22 @@ def routed_expert_row_count(token_count: int) -> int:
     return max(token_count - 1, 0)
 
 
+def _interleave_by_host(candidates: Sequence["WorkerSnapshot"]) -> list["WorkerSnapshot"]:
+    if not candidates:
+        return []
+    by_host: OrderedDict[str, list["WorkerSnapshot"]] = OrderedDict()
+    for worker in candidates:
+        host = backend_host(worker.session_url or worker.url)
+        by_host.setdefault(host, []).append(worker)
+    spread: list["WorkerSnapshot"] = []
+    max_per_host = max(len(workers) for workers in by_host.values())
+    for idx in range(max_per_host):
+        for workers in by_host.values():
+            if idx < len(workers):
+                spread.append(workers[idx])
+    return spread
+
+
 class SessionRouter:
     def __init__(
         self,
@@ -89,7 +139,7 @@ class SessionRouter:
         # OrderedDict: key=session_id -> value=(worker_rank, last_used_ts)
         self._map: OrderedDict[int, tuple[int, float]] = OrderedDict()
 
-        self._round_robin_cursor = 0
+        self._served_this_round: set[int] = set()
         self._lock = asyncio.Lock()
         self.logger = get_logger()
 
@@ -118,8 +168,12 @@ class SessionRouter:
         candidates = self._registry.active_entrypoints()
         if not candidates:
             return -1, None
-        worker = candidates[self._round_robin_cursor % len(candidates)]
-        self._round_robin_cursor += 1
+        spread = _interleave_by_host(candidates)
+        worker = next((w for w in spread if w.rank not in self._served_this_round), None)
+        if worker is None:
+            self._served_this_round.clear()
+            worker = spread[0]
+        self._served_this_round.add(worker.rank)
         return worker.rank, worker.actor
 
     async def get_worker(self, session_id: int) -> Optional[Any]:
@@ -143,8 +197,10 @@ class SessionRouter:
 
 async def _resolve_routed_experts(routed_experts: np.ndarray | RayObjectRef) -> np.ndarray:
     if isinstance(routed_experts, RayObjectRef):
-        routed_experts_value = await routed_experts
-        free_object_refs([routed_experts])
+        try:
+            routed_experts_value = await routed_experts
+        finally:
+            free_object_refs([routed_experts])
     else:
         routed_experts_value = routed_experts
     assert routed_experts_value is not None, "routed_experts should not be empty after resolution"
@@ -170,7 +226,7 @@ async def merge_incremental_routed_experts(
     Returns:
         np.ndarray | RayObjectRef | None: Unchanged current payload for offset zero,
         or a new object ref containing retained history and the returned suffix.
-        Resolved input refs are released, including on length-validation failure.
+        The current ref is consumed on merge. History stays with the caller until the merge succeeds.
     """
     if start_len == 0:
         if isinstance(history, RayObjectRef):
@@ -181,10 +237,13 @@ async def merge_incremental_routed_experts(
             free_object_refs([current])
         raise ValueError("Incremental R3 requires both retained history and a returned suffix")
     current_array = await _resolve_routed_experts(current)
-    history_array = await _resolve_routed_experts(history)
+    history_array = np.asarray(await history) if isinstance(history, RayObjectRef) else history
     if len(history_array) != start_len or len(current_array) != total_len - start_len:
         raise ValueError("Incremental R3 length mismatch; retained history or server offset is invalid")
-    return ray.put(np.concatenate([history_array, current_array], axis=0))
+    merged = ray.put(np.concatenate([history_array, current_array], axis=0))
+    if isinstance(history, RayObjectRef):
+        free_object_refs([history])
+    return merged
 
 
 class PartialRolloutHandler:
@@ -268,7 +327,10 @@ class PartialRolloutHandler:
                     "Current routed_experts length mismatch; check server routed_experts_start_len support: "
                     f"got={len(cur_routed_experts)}, expected={current_expect_len}"
                 )
-            history_routed_experts = await _resolve_routed_experts(history_routed_experts)  # type: ignore[assignment]
+            history_ref = history_routed_experts
+            # reset_response still owns history if validation or publication fails.
+            if isinstance(history_routed_experts, RayObjectRef):
+                history_routed_experts = await history_routed_experts
             history_routed_experts_len = len(history_routed_experts)
             assert history_routed_experts_len == history_routed_experts_expect_len, (
                 f"History routed_experts len mismatch before partial rollout concatenation: "
@@ -289,17 +351,22 @@ class PartialRolloutHandler:
                 f"prompt_tokens={prompt_tokens}, completion_tokens={completion_tokens}"
             )
             rollout_state.routed_experts = ray.put(concat_routed_experts)
+            if isinstance(history_ref, RayObjectRef):
+                free_object_refs([history_ref])
             end_time = time.perf_counter()
             self.logger.debug(
                 f"[PartialRolloutHandler] Postprocess routed_experts concatenation time: {end_time - start_time:.4f} seconds"
             )
         elif history_routed_experts is None and routed_experts is not None:
             # case 2: 上一次 rolloutstate 没有 response, 需要历史的 routed_experts， response_ids, logprobs 为空，直接赋值本次的 routed_experts 即可
-            assert not history_response_ids and not history_logprobs, (
-                "Got None historical routed_experts, but historical response_ids or logprobs exist: "
-                f"history_response_ids_len={len(history_response_ids)}, "
-                f"history_logprobs_len={len(history_logprobs)}, "
-            )
+            if history_response_ids or history_logprobs:
+                if isinstance(routed_experts, RayObjectRef):
+                    free_object_refs([routed_experts])
+                raise ValueError(
+                    "Got None historical routed_experts, but historical response_ids or logprobs exist: "
+                    f"history_response_ids_len={len(history_response_ids)}, "
+                    f"history_logprobs_len={len(history_logprobs)}"
+                )
             rollout_state.routed_experts = routed_experts
         elif history_routed_experts is not None and routed_experts is None:
             # case3: 本次推理为超发的任务, token 还未生成时就被 abort了，所以本次 routed_experts 为空，并且response_ids, logprobs 需要也为空
