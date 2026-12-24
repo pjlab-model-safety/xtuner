@@ -31,6 +31,7 @@ from xtuner.v1.train.trainer import LoadCheckpointConfig
 from xtuner.v1.utils import (
     XTUNER_DETERMINISTIC,
     ParallelConfigException,
+    empty_host_cache,
     get_device,
     get_logger,
     get_torch_device_module,
@@ -330,14 +331,19 @@ class TrainingWorker(SingleAcceleratorWorker):
         for name, role in roles.items():
             if name != optimizer_role and role.optimizer_on_device:
                 offloaded = role.offload_optimizer() or offloaded
+        if model_role is not None and not roles[model_role].model_on_device:
+            # Both models fit on the device together, but their pinned host copies do not: load the
+            # incoming role, return its previous copy, and only then let the outgoing role pin one.
+            # The next role may initialize NCCL resources outside the tensor allocator, so the
+            # previous role's unused cache is released before the load.
+            DEVICE_MODULE.empty_cache()
+            roles[model_role].onload_model()
+            empty_host_cache()
+        for name, role in roles.items():
             if name != model_role and role.model_on_device:
                 offloaded = role.offload_model() or offloaded
         if offloaded:
-            # The next role may initialize NCCL resources outside the tensor allocator.
-            # Release the previous role's unused cache before loading the next one.
             DEVICE_MODULE.empty_cache()
-        if model_role is not None:
-            roles[model_role].onload_model()
         if optimizer_role is not None:
             roles[optimizer_role].onload_optimizer()
 
@@ -430,7 +436,10 @@ class TrainingWorker(SingleAcceleratorWorker):
             WorkerLogItem: Actor training metrics.
         """
         self.actor.require_train_residency()
-        return self.actor.fit(self._require_batch())
+        logs = self.actor.fit(self._require_batch())
+        # The fit's offloaded activations outlive it only in the host cache.
+        empty_host_cache()
+        return logs
 
     @ray_method
     def critic_collect_values(self, return_values: bool) -> TokenBatchProto | None:
@@ -472,7 +481,9 @@ class TrainingWorker(SingleAcceleratorWorker):
         if self.critic is None:
             raise RuntimeError("critic role is not configured")
         self.critic.require_train_residency()
-        return self.critic.fit(self._require_batch())
+        logs = self.critic.fit(self._require_batch())
+        empty_host_cache()
+        return logs
 
     @ray_method
     def save(self, checkpoint_path: Path | str, no_save_optimizer: bool = False) -> None:
@@ -507,8 +518,7 @@ class TrainingWorker(SingleAcceleratorWorker):
         optimizer_role = self._resident_optimizer_role()
         try:
             for name, role in self._roles().items():
-                # Export needs only one model, not optimizer state. Offload the
-                # previous role before loading the next full model.
+                # Export needs only one model at a time and no optimizer state.
                 self.set_residency(name, None)
                 role.save_hf(hf_path / name, save_dtype)
         finally:
