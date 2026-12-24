@@ -11,7 +11,7 @@ import math
 import unittest
 from unittest.mock import patch
 
-from xtuner.v1.rl.trainer.pack import RLDataPacker
+from xtuner.v1.rl.trainer.pack import RLDataPacker, pack_capacity
 
 
 def _greedy_reference_plan(
@@ -273,6 +273,83 @@ class TestRLDataPacker(unittest.TestCase):
         seen = [index for rank in plan for step in rank for pack in step for index in pack]
         self.assertEqual(sorted(seen), list(range(7)))
         self.assertGreaterEqual(padding, 4 * self.PACK_MAX_LENGTH - sum(lengths))
+
+
+class TestPackAlignAndOrder(unittest.TestCase):
+    PACK_MAX_LENGTH = 32
+
+    def _make_packer(self, **overrides: object) -> RLDataPacker:
+        options: dict[str, object] = {
+            "pack_max_length": self.PACK_MAX_LENGTH,
+            "world_size": 2,
+            "data_replicate_size": 1,
+            "optimizer_steps": 1,
+            "pack_strategy": "legacy",
+        }
+        return RLDataPacker(**{**options, **overrides})  # type: ignore[arg-type]
+
+    def test_pack_capacity(self):
+        self.assertEqual(pack_capacity(0, 32, None), 32)
+        self.assertEqual(pack_capacity(13, 32, None), 32)
+        self.assertEqual(pack_capacity(0, 32, 8), 8)
+        self.assertEqual(pack_capacity(1, 32, 8), 8)
+        self.assertEqual(pack_capacity(13, 32, 8), 16)
+        self.assertEqual(pack_capacity(32, 32, 8), 32)
+
+    def test_pack_align_must_divide_pack_max_length(self):
+        for pack_align in (0, -8, 7):
+            with self.subTest(pack_align=pack_align), self.assertRaisesRegex(ValueError, "pack_align"):
+                self._make_packer(pack_align=pack_align)
+
+    def test_unknown_pack_order_raises(self):
+        with self.assertRaisesRegex(ValueError, "pack order"):
+            self._make_packer(pack_order="shortest_first")  # type: ignore[arg-type]
+
+    @patch("xtuner.v1.rl.trainer.pack.XTUNER_DETERMINISTIC", True)
+    def test_pack_align_counts_each_pack_at_its_own_capacity(self):
+        # Greedy packs: [16, 7] -> 23, [30] -> 30, [8, 8, 8, 7] -> 31, [10, 8, 6] -> 24. They are dealt
+        # one at a time to the two DP ranks, so rank 0 holds the first and third, rank 1 the rest.
+        lengths = [16, 7, 30, 8, 8, 8, 7, 10, 8, 6]
+
+        plan, padding = self._make_packer(pack_align=8).pack(lengths)
+
+        packs = [pack for rank in plan for step in rank for pack in step]
+        self.assertEqual([[lengths[i] for i in pack] for pack in packs], [[16, 7], [8, 8, 8, 7], [30], [10, 8, 6]])
+        self.assertEqual(padding, 24 + 32 + 32 + 24 - sum(lengths))
+        self.assertEqual(plan, self._make_packer().pack(lengths)[0])
+        self.assertEqual(self._make_packer().pack(lengths)[1], 4 * self.PACK_MAX_LENGTH - sum(lengths))
+
+    @patch("xtuner.v1.rl.trainer.pack.XTUNER_DETERMINISTIC", True)
+    def test_pack_align_empty_pack_takes_one_multiple(self):
+        # Five packs of 24, 30, 23, 23 and 31 tokens; the sixth slot is empty.
+        lengths = [10, 8, 6, 30, 16, 7, 12, 4, 7, 20, 2, 9]
+
+        plan, padding = self._make_packer(pack_align=8).pack(lengths)
+
+        self.assertEqual(plan[1][0][-1], [])
+        self.assertEqual(padding, 24 + 32 + 24 + 24 + 32 + 8 - sum(lengths))
+
+    @patch("xtuner.v1.rl.trainer.pack.XTUNER_DETERMINISTIC", True)
+    def test_longest_first_runs_the_padded_longest_packs_first(self):
+        lengths = [16, 7, 30, 8, 8, 8, 7, 10, 8, 6]
+        dealt = [[[[0, 1], [3, 4, 5, 6]]], [[[2], [7, 8, 9]]]]
+
+        plan, padding = self._make_packer(pack_align=8, pack_order="longest_first").pack(lengths)
+
+        # Rank 0's second pack pads to 32 against 24, so it moves to the first slot.
+        self.assertEqual(plan, [[[[3, 4, 5, 6], [0, 1]]], [[[2], [7, 8, 9]]]])
+        self.assertEqual(self._make_packer(pack_align=8).pack(lengths)[0], dealt)
+        self.assertEqual(padding, self._make_packer(pack_align=8).pack(lengths)[1])
+
+    @patch("xtuner.v1.rl.trainer.pack.XTUNER_DETERMINISTIC", True)
+    def test_longest_first_breaks_ties_by_attention_cost(self):
+        # Every pack pads to 32; the squared sample lengths order [20, 2, 9] > [16, 7] > [10, 8, 6].
+        lengths = [10, 8, 6, 30, 16, 7, 12, 4, 7, 20, 2, 9]
+
+        plan, padding = self._make_packer(pack_order="longest_first").pack(lengths)
+
+        self.assertEqual(plan, [[[[9, 10, 11], [4, 5], [0, 1, 2]]], [[[3], [6, 7, 8], []]]])
+        self.assertEqual(padding, 6 * self.PACK_MAX_LENGTH - sum(lengths))
 
 
 if __name__ == "__main__":
