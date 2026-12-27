@@ -390,6 +390,7 @@ class TrainingController:
         use_3d_position_ids = False
         has_rollout_logprobs = False
         has_routed_experts = False
+        aux_token_field_dtypes: dict[str, str] | None = None
         for group in rollout_groups:
             # Phase 1: session reward clustering keeps one reward per agentic session so
             # rewards/* and advantages are not amplified by per-session segment counts.
@@ -415,6 +416,14 @@ class TrainingController:
                 use_3d_position_ids = use_3d_position_ids or meta.position_layout == "mrope_3d"
                 has_rollout_logprobs = has_rollout_logprobs or meta.has_rollout_logprobs
                 has_routed_experts = has_routed_experts or meta.has_routed_experts
+                state_aux_dtypes = {name: value.dtype.name for name, value in (state.aux_token_fields or {}).items()}
+                if aux_token_field_dtypes is None:
+                    aux_token_field_dtypes = state_aux_dtypes
+                elif state_aux_dtypes != aux_token_field_dtypes:
+                    raise ValueError(
+                        "All samples in one training batch must share the same aux_token_fields keys and dtypes: "
+                        f"rollout_id={state.rollout_id} has {state_aux_dtypes}, expected {aux_token_field_dtypes}"
+                    )
 
         pack_loss_keys = ["rollout_logprobs"] if has_rollout_logprobs else []
         if self._has_critic:
@@ -427,6 +436,7 @@ class TrainingController:
                 "use_3d_position_ids": use_3d_position_ids,
                 "pack_loss_keys": pack_loss_keys,
                 "has_routed_experts": has_routed_experts,
+                "aux_token_field_dtypes": aux_token_field_dtypes or {},
             },
             "cluster_rewards": cluster_rewards_list,
             "distillation_reward_observations": distillation_reward_observations,
