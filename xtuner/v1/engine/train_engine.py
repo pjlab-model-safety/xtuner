@@ -273,9 +273,20 @@ class TrainEngine:
         self.model.init_weights()
 
     @_no_grad
-    def clip_grad_norm(self, do_clip: bool = True, dtype=torch.float32):
+    def clip_grad_norm(
+        self,
+        do_clip: bool = True,
+        dtype=torch.float32,
+        discard_grad_modules: tuple[torch.nn.Module, ...] = (),
+    ):
         ProberList.before_clip_grad_norm(self.model)
         self.model.scale_and_reduce_grad()
+        # Grads of these modules are dropped after the sync and before norm/clip: the optimizer then
+        # skips them (no momentum, no weight decay) and they do not enter the global grad norm.
+        # Every rank must pass the same modules, or the grad norm collectives diverge.
+        for module in discard_grad_modules:
+            for param in module.parameters():
+                param.grad = None
 
         trainable_params = [p for _, p in self.model.trainable_parameters()]
         all_grads = [p.grad for p in trainable_params if p.grad is not None]
