@@ -119,7 +119,8 @@ class TeacherTargets(BaseModel):
 
 
 class SamplerTopK(BaseModel):
-    """The sampler's top-k distribution at every position, aligned with ``input_ids``.
+    """The sampler's top-k distribution at every position, aligned with
+    ``input_ids``.
 
     Row ``t`` is the distribution that produced ``input_ids[t]``, the same alignment as
     ``RolloutState.logprobs``. Log-probabilities are normalized over the full vocabulary, not
