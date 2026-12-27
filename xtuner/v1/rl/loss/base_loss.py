@@ -2,6 +2,7 @@ from typing import Any, ClassVar, Literal, Protocol
 
 import torch
 import torch.distributed as dist
+from pydantic import Field
 from torch.distributed.device_mesh import DeviceMesh
 from typing_extensions import Self
 
@@ -136,6 +137,7 @@ class BaseRLLossConfig(CELossConfig):
                 - old_logprobs (torch.Tensor | None): Old policy log probabilities (optional, can be set later)
                 - rollout_is_weights (torch.Tensor | None): Importance sampling weights
                 - ref_logprobs (torch.Tensor | None): Reference model log probabilities
+                - aux_token_fields (dict[str, torch.Tensor] | None): Optional per-token auxiliary fields
             sp_mesh (DeviceMesh | None): Sequence parallel device mesh
             device (str | torch.device): Target device of the built loss kwargs. Defaults to the
                 accelerator device; pass ``"cpu"`` to build the context before any device transfer.
@@ -156,6 +158,7 @@ class BaseRLLossConfig(CELossConfig):
         old_logprobs = data.get("old_logprobs", None)
         rollout_is_weights = data.get("rollout_is_weights", None)
         ref_logprobs = data.get("ref_logprobs", None)
+        aux_token_fields = data.get("aux_token_fields") or {}
 
         loss_weight = None
         if self.loss_reduction == "sample":
@@ -180,6 +183,7 @@ class BaseRLLossConfig(CELossConfig):
             rollout_logprobs=rollout_logprobs,
             is_weights=rollout_is_weights,
             ref_logprobs=ref_logprobs,
+            aux_token_fields=aux_token_fields,
         ).to(device)
         if sp_mesh is not None and sp_mesh.size() > 1:
             loss_kwargs = loss_kwargs.sp_split(sp_mesh)
@@ -200,6 +204,8 @@ class BaseRLLossKwargs(CELossKwargs):
         kl_loss_weight (torch.Tensor | None): Weights for each token in the KL loss computation, if used.
         rollout_logprobs (torch.Tensor | None): Rollout log probabilities from inference engine, used for importance sampling.
         is_weights (torch.Tensor | None): Importance sampling weights. If None, importance sampling is not used.
+        aux_token_fields (dict[str, torch.Tensor]): Optional per-token auxiliary fields aligned with
+            ``shifted_labels``; dtypes are preserved as-is.
     """
 
     rollout_logprobs: torch.Tensor | None = None
@@ -210,6 +216,7 @@ class BaseRLLossKwargs(CELossKwargs):
     kl_loss_weight: torch.Tensor | None = None
     global_grad_tokens: torch.Tensor | None = None
     is_weights: torch.Tensor | None = None
+    aux_token_fields: dict[str, torch.Tensor] = Field(default_factory=dict)
 
     def sp_split(self, sp_mesh: DeviceMesh) -> Self:
         # Call parent class to handle shifted_labels
@@ -220,6 +227,12 @@ class BaseRLLossKwargs(CELossKwargs):
             self.rollout_logprobs = sp_split(self.rollout_logprobs, sp_mesh=sp_mesh, split_dim=1, padding_value=0.0)
         if self.is_weights is not None:
             self.is_weights = sp_split(self.is_weights, sp_mesh=sp_mesh, split_dim=1, padding_value=1.0)
+        if self.aux_token_fields:
+            # sp_split pads with the tensor dtype and narrows the slice, so integer and bool dtypes stay intact.
+            self.aux_token_fields = {
+                name: sp_split(tensor, sp_mesh=sp_mesh, split_dim=1, padding_value=0)
+                for name, tensor in self.aux_token_fields.items()
+            }
         # 1. 这里不用对old_logprobs和ref_logprobs进行sp_split，因为他是模型 fwd 生成的，
         # 因为模型 fwd 前一定会对 seq_ctx 进行 sp_split。
         # 2. global_grad_tokens 是scalar Tensor, 不用进行sp_split。
@@ -246,6 +259,8 @@ class BaseRLLossKwargs(CELossKwargs):
             self.policy_loss_weight = self.policy_loss_weight.to(device)
         if self.kl_loss_weight is not None:
             self.kl_loss_weight = self.kl_loss_weight.to(device)
+        if self.aux_token_fields:
+            self.aux_token_fields = {name: tensor.to(device) for name, tensor in self.aux_token_fields.items()}
         return self
 
 

@@ -7,14 +7,14 @@ training worker only holds a ``TrainBatch | None``; roles and consumers borrow i
 from __future__ import annotations
 
 from dataclasses import dataclass
-from typing import TYPE_CHECKING, Iterator, Literal, Sequence, cast
+from typing import TYPE_CHECKING, Any, Iterator, Literal, Sequence, cast
 
 import numpy as np
 import ray
 import torch
 import torch.distributed as dist
 
-from xtuner.v1.data_proto.rl_data import MM_PIXEL_FIELDS, RolloutState
+from xtuner.v1.data_proto.rl_data import AUX_TOKEN_FIELD_DTYPE_NAMES, MM_PIXEL_FIELDS, RolloutState
 from xtuner.v1.data_proto.sequence_context import SequenceContext
 from xtuner.v1.model.compose.base import BaseComposeConfig
 from xtuner.v1.train.sp_batch_broadcast import broadcast_batch
@@ -32,6 +32,9 @@ if TYPE_CHECKING:
 
 
 _UINT16_CAPACITY = 1 << 16
+_AUX_TOKEN_FIELD_TORCH_DTYPES: dict[str, torch.dtype] = {
+    name: getattr(torch, name) for name in AUX_TOKEN_FIELD_DTYPE_NAMES
+}
 
 
 @dataclass
@@ -39,13 +42,15 @@ class TrainSample:
     """CPU training tensors of one rollout sample.
 
     ``values``, ``returns`` and ``advantages`` start as ``None`` and are filled by later stages. The source ``seq_ctx``
-    keeps object refs unresolved; each pack resolves them again from the pristine cache.
+    keeps object refs unresolved; each pack resolves them again from the pristine cache. ``aux_token_fields`` holds
+    shifted per-token passthrough tensors aligned with ``shifted_labels``.
     """
 
     seq_ctx: SequenceContext
     shifted_labels: torch.Tensor
     rollout_logprobs: torch.Tensor | None
     teacher_targets: dict[str, torch.Tensor]
+    aux_token_fields: dict[str, torch.Tensor] | None = None
     reward_score: float | None = None
     values: torch.Tensor | None = None
     returns: torch.Tensor | None = None
@@ -99,6 +104,7 @@ class TrainBatch:
         self.model_cfg = model_cfg
         self.teacher_loss_keys = teacher_loss_keys
         self.distillation_config = distillation_config
+        self._aux_dtypes = self._resolve_aux_token_field_dtypes(attrs, states)
         self._samples: list[TrainSample] = [
             self._build_sample(state, attrs["use_3d_position_ids"], teacher_adapter) for state in states
         ]
@@ -138,7 +144,7 @@ class TrainBatch:
             target_length = 1
         padding_len = target_length - total_tokens
 
-        fields: dict[str, torch.Tensor | None] = {}
+        fields: dict[str, Any] = {}
         if samples:
             fields["shifted_labels"] = torch.cat([sample.shifted_labels for sample in samples], dim=1)
             advantages = [sample.advantages for sample in samples]
@@ -171,6 +177,14 @@ class TrainBatch:
                 if not all(value is not None for value in values):
                     raise ValueError(f"Required pack field {key} must be present on every sample: {key}")
                 fields[key] = torch.cat([cast(torch.Tensor, value) for value in values], dim=1)
+            if self._aux_dtypes:
+                fields["aux_token_fields"] = {
+                    name: torch.cat(
+                        [cast(dict[str, torch.Tensor], sample.aux_token_fields)[name] for sample in samples],
+                        dim=1,
+                    )
+                    for name in self._aux_dtypes
+                }
         else:
             # Scheduling-only padding slot: the whole pack materializes as padding.
             fields["shifted_labels"] = self._padding_loss_input("shifted_labels", padding_len)
@@ -184,16 +198,26 @@ class TrainBatch:
                 fields[key] = self._padding_loss_input(key, padding_len) if key in self._loss_keys() else None
             for key in self.teacher_loss_keys:
                 fields[key] = self._padding_loss_input(key, padding_len)
+            if self._aux_dtypes:
+                fields["aux_token_fields"] = {
+                    name: self._padding_aux_token_field(name, padding_len) for name in self._aux_dtypes
+                }
 
         if samples and padding_len > 0:
-            fields = {
-                key: (
-                    torch.cat([cast(torch.Tensor, value), self._padding_loss_input(key, padding_len)], dim=1)
-                    if value is not None
-                    else None
-                )
-                for key, value in fields.items()
-            }
+            padded_fields: dict[str, Any] = {}
+            for key, value in fields.items():
+                if key == "aux_token_fields":
+                    padded_fields[key] = {
+                        name: torch.cat([tensor, self._padding_aux_token_field(name, padding_len)], dim=1)
+                        for name, tensor in cast(dict[str, torch.Tensor], value).items()
+                    }
+                else:
+                    padded_fields[key] = (
+                        torch.cat([cast(torch.Tensor, value), self._padding_loss_input(key, padding_len)], dim=1)
+                        if value is not None
+                        else None
+                    )
+            fields = padded_fields
 
         if "trial_supervised_tokens" in self.attrs:
             totals = self.attrs["trial_supervised_tokens"]
@@ -214,6 +238,10 @@ class TrainBatch:
         seq_len = seq_ctx.input_ids.shape[1]
         for key, value in fields.items():
             if value is None:
+                continue
+            if key == "aux_token_fields":
+                for name, tensor in cast(dict[str, torch.Tensor], value).items():
+                    assert tensor.shape[1] == seq_len, f"aux_token_fields[{name}]: {tensor.shape[1]} vs {seq_len}"
                 continue
             assert value.shape[1] == seq_len, f"{key}: {value.shape[1]} vs {seq_len}"
         return FullPack(indices, lengths, {"seq_ctx": seq_ctx, **fields})
@@ -404,6 +432,30 @@ class TrainBatch:
             for sample, scalar in zip(self._samples, payload)
         ]
 
+    @staticmethod
+    def _resolve_aux_token_field_dtypes(
+        attrs: TrainBatchAttr,
+        states: list[RolloutState],
+    ) -> dict[str, str]:
+        declared = attrs.get("aux_token_field_dtypes")
+        if declared is not None:
+            return dict(declared)
+        resolved: dict[str, str] | None = None
+        for state in states:
+            state_dtypes = {name: value.dtype.name for name, value in (state.aux_token_fields or {}).items()}
+            if resolved is None:
+                resolved = state_dtypes
+            elif state_dtypes != resolved:
+                raise ValueError(
+                    "All samples in one training batch must share the same aux_token_fields keys and dtypes: "
+                    f"rollout_id={state.rollout_id} has {state_dtypes}, expected {resolved}"
+                )
+        return resolved or {}
+
+    def _padding_aux_token_field(self, name: str, padding_len: int) -> torch.Tensor:
+        dtype = _aux_token_torch_dtype(name, self._aux_dtypes[name])
+        return torch.zeros((1, padding_len), dtype=dtype)
+
     def _build_sample(
         self,
         state: RolloutState,
@@ -420,6 +472,34 @@ class TrainBatch:
         rollout_logprobs: torch.Tensor | None = None
         if state.logprobs is not None:
             rollout_logprobs = torch.tensor(state.logprobs[1:], dtype=torch.float32).unsqueeze(0)
+
+        aux_token_fields: dict[str, torch.Tensor] | None = None
+        state_aux_fields = state.aux_token_fields or {}
+        if self._aux_dtypes:
+            unexpected = sorted(set(state_aux_fields) - set(self._aux_dtypes))
+            if unexpected:
+                raise ValueError(
+                    f"Unexpected aux token field(s) {unexpected} for rollout_id={state.rollout_id}: "
+                    f"batch declares {sorted(self._aux_dtypes)}"
+                )
+            aux_token_fields = {}
+            for name, dtype_name in self._aux_dtypes.items():
+                if name not in state_aux_fields:
+                    raise ValueError(f"Aux token field {name!r} is missing for rollout_id={state.rollout_id}")
+                value = state_aux_fields[name]
+                if value.dtype.name != dtype_name:
+                    raise ValueError(
+                        f"Aux token field {name!r} for rollout_id={state.rollout_id} has dtype {value.dtype.name}, "
+                        f"expected {dtype_name}"
+                    )
+                torch_dtype = _aux_token_torch_dtype(name, dtype_name)
+                # Align with the shifted layout like rollout_logprobs: drop the first unshifted token.
+                aux_token_fields[name] = torch.tensor(value[1:], dtype=torch_dtype).unsqueeze(0)
+        elif state_aux_fields:
+            raise ValueError(
+                f"Unexpected aux token field(s) {sorted(state_aux_fields)} for rollout_id={state.rollout_id}: "
+                "batch declares no aux_token_fields"
+            )
 
         position_ids = state.position_ids
         if use_3d_position_ids and (position_ids is None or position_ids.ndim != 3):
@@ -440,6 +520,7 @@ class TrainBatch:
             shifted_labels=shifted_labels_t,
             rollout_logprobs=rollout_logprobs,
             teacher_targets=teacher_adapter.rollout_teacher_targets(state, shifted_labels=shifted_labels),
+            aux_token_fields=aux_token_fields,
             reward_score=float(state.reward["score"])
             if state.reward is not None and "score" in state.reward
             else None,
@@ -772,3 +853,10 @@ def _rollout_routed_experts_storage_dtype(n_routed_experts: int) -> torch.dtype:
     if n_routed_experts <= _UINT16_CAPACITY:
         return torch.uint16
     return torch.long
+
+
+def _aux_token_torch_dtype(name: str, dtype_name: str) -> torch.dtype:
+    try:
+        return _AUX_TOKEN_FIELD_TORCH_DTYPES[dtype_name]
+    except KeyError:
+        raise ValueError(f"Unsupported dtype {dtype_name!r} for aux token field {name!r}") from None

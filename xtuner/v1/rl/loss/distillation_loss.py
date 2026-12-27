@@ -153,6 +153,7 @@ class DistillationLossConfig(BaseRLLossConfig):
             target_token_ids=data.get("target_token_ids"),
             teacher_indices=data.get("teacher_indices"),
             tool_protocol=data.get("tool_protocol"),
+            aux_token_fields=data.get("aux_token_fields") or {},
         )
         # Rollout teacher targets can be large, so shard them before moving the
         # local slice to the accelerator.
