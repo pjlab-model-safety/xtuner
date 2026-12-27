@@ -38,6 +38,15 @@ from torch.distributed.device_mesh import DeviceMesh
 #    It's equivalent to loss calculation in sp1, dp1 and grad acc 1.
 
 
+def _is_tensor_dict(value: Any) -> bool:
+    """Whether ``value`` is a non-empty dict of positive-dim tensors split and concatenated with chunk fields."""
+    return (
+        isinstance(value, dict)
+        and bool(value)
+        and all(isinstance(item, torch.Tensor) and item.dim() > 0 for item in value.values())
+    )
+
+
 class BaseLossKwargs(BaseModel):
     """Everything needed to compute the loss.
 
@@ -49,21 +58,31 @@ class BaseLossKwargs(BaseModel):
 
     def chunk(self, chunk_size) -> list["BaseLossKwargs"]:
         tensor_fields: dict[str, tuple[torch.Tensor, ...]] = {}
+        tensor_dict_fields: dict[str, dict[str, tuple[torch.Tensor, ...]]] = {}
         non_tensor_fields: dict[str, Any] = {}
         for field_name, field_value in self.__dict__.items():
             if isinstance(field_value, torch.Tensor) and field_value.dim() > 0:
                 tensor_fields[field_name] = torch.split(field_value, chunk_size, dim=1)
+            elif _is_tensor_dict(field_value):
+                tensor_dict_fields[field_name] = {
+                    key: torch.split(tensor, chunk_size, dim=1) for key, tensor in field_value.items()
+                }
             else:  # scalar or 0-dim tensor such as global_grad_tokens
                 non_tensor_fields[field_name] = field_value
 
-        assert len(tensor_fields) > 0, "At least one field should be a tensor to chunk."
+        assert tensor_fields or tensor_dict_fields, "At least one field should be a tensor to chunk."
 
-        num_chunks = len(next(iter(tensor_fields.values())))
+        if tensor_fields:
+            num_chunks = len(next(iter(tensor_fields.values())))
+        else:
+            num_chunks = len(next(iter(next(iter(tensor_dict_fields.values())).values())))
         chunks = []
         for i in range(num_chunks):
             chunk_dict = {}
             for field_name, splits in tensor_fields.items():
                 chunk_dict[field_name] = splits[i]
+            for field_name, named_splits in tensor_dict_fields.items():
+                chunk_dict[field_name] = {key: splits[i] for key, splits in named_splits.items()}
             for field_name, field_value in non_tensor_fields.items():
                 chunk_dict[field_name] = field_value
             chunks.append(type(self)(**chunk_dict))
@@ -76,19 +95,25 @@ class BaseLossKwargs(BaseModel):
         # Collect all tensor field names (based on chunk[0]'s fields; pydantic extra=forbid also requires fields to be consistent)
         first = chunks[0]
         tensor_field_names: list[str] = []
+        tensor_dict_field_names: list[str] = []
         non_tensor_fields: dict[str, Any] = {}
         for field_name, field_value in first.__dict__.items():
             if isinstance(field_value, torch.Tensor) and field_value.dim() > 0:
                 tensor_field_names.append(field_name)
+            elif _is_tensor_dict(field_value):
+                tensor_dict_field_names.append(field_name)
             else:
                 non_tensor_fields[field_name] = field_value
 
-        assert len(tensor_field_names) > 0, "At least one field should be a tensor to cat."
+        assert tensor_field_names or tensor_dict_field_names, "At least one field should be a tensor to cat."
 
-        cat_dict: dict[str, torch.Tensor] = {}
+        cat_dict: dict[str, Any] = {}
         for field_name in tensor_field_names:
             tensors = [getattr(c, field_name) for c in chunks]
             cat_dict[field_name] = torch.cat(tensors, dim=1)
+        for field_name in tensor_dict_field_names:
+            dicts = [getattr(c, field_name) for c in chunks]
+            cat_dict[field_name] = {key: torch.cat([d[key] for d in dicts], dim=1) for key in dicts[0]}
 
         cat_dict.update(non_tensor_fields)
 

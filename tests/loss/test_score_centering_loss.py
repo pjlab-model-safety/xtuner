@@ -342,14 +342,17 @@ class TestScoreCenteringModes:
 
 class _RecordingRolloutIS(RolloutImportanceSampling):
     calls: ClassVar[list[tuple[torch.Tensor, torch.Tensor, torch.Tensor]]] = []
+    aux_calls: ClassVar[list[dict[str, torch.Tensor] | None]] = []
 
     def record_ratio(
         self,
         old_log_prob: torch.Tensor,
         rollout_log_prob: torch.Tensor,
         response_mask: torch.Tensor,
+        aux_token_fields: dict[str, torch.Tensor] | None = None,
     ) -> None:
         self.calls.append((old_log_prob.clone(), rollout_log_prob.clone(), response_mask.clone()))
+        self.aux_calls.append(aux_token_fields)
 
 
 class TestScoreCenteringSkipOldLogprobs:
