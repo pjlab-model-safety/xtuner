@@ -518,13 +518,17 @@ class TestAnthropicToolTrace(unittest.IsolatedAsyncioTestCase):
 
 
 class TestIncrementalSessionRoutedExperts(unittest.IsolatedAsyncioTestCase):
-    async def test_incremental_trace_nodes_equal_full_transport(self):
+    """验证 SessionServer 保存完整与增量路由时的轨迹一致性。"""
+
+    async def test_incremental_trace_nodes_equal_full_transport(self) -> None:
+        # LMDeploy 返回的整段路由与增量路由应写入相同的训练片段。
         import numpy as np
 
         from xtuner.v1.rl.rollout.trace_store import TokenizedSegment
 
-        async def run(incremental, leased):
+        async def run(incremental: bool, leased: bool, backend: str = "lmdeploy") -> list[TokenizedSegment]:
             server = SessionServer.__new__(SessionServer)
+            server.rollout_backend = backend
             server.enable_return_routed_experts = True
             server.supports_routed_experts_start_len = incremental
             server.stop_word = "<eos>"
@@ -552,7 +556,9 @@ class TestIncrementalSessionRoutedExperts(unittest.IsolatedAsyncioTestCase):
             start = payload.get("routed_experts_start_len", 0)
             self.assertEqual(start, 2 if incremental else 0)
             full = np.arange(24, dtype=np.uint16).reshape(6, 2, 2)
-            server._decode_routed_experts = AsyncMock(return_value=full[start:])
+            payload_routes = "delta-ref" if incremental else "new-ref"
+            resolve = AsyncMock(return_value=full[start:])
+            lmdeploy = SimpleNamespace(resolve_routed_experts=resolve) if backend == "lmdeploy" else None
             response = {
                 "choices": [
                     {
@@ -560,11 +566,14 @@ class TestIncrementalSessionRoutedExperts(unittest.IsolatedAsyncioTestCase):
                         "finish_reason": "stop",
                         "output_ids": [16, 17],
                         "output_token_logprobs": [[-0.1, 16], [-0.2, 17]],
-                        "routed_experts": "new-ref",
+                        "routed_experts": payload_routes if lmdeploy else full.tolist(),
                     }
                 ]
             }
-            with patch.object(session_server_module.ray, "put", side_effect=lambda x: x):
+            with (
+                patch.dict("sys.modules", lmdeploy=lmdeploy),
+                patch.object(session_server_module.ray, "put", side_effect=lambda x: x),
+            ):
                 await server.on_response(
                     response,
                     session_server_module.FMT_OPENAI,
@@ -572,15 +581,20 @@ class TestIncrementalSessionRoutedExperts(unittest.IsolatedAsyncioTestCase):
                     routed_experts_start_len=start,
                     lease=SimpleNamespace(request_id="request-1", model_step=3) if leased else None,
                 )
+            if lmdeploy:
+                resolve.assert_awaited_once_with(payload_routes)
             return inserted
 
         for leased in (False, True):
             with self.subTest(leased=leased):
                 legacy, incremental = await run(False, leased), await run(True, leased)
+                # 其他后端的内联路由在未安装 LMDeploy 时也可写入。
+                inline = await run(False, leased, "vllm")
                 self.assertEqual(len(incremental), 2)
-                for left, right in zip(legacy, incremental):
+                for left, right, local in zip(legacy, incremental, inline, strict=True):
                     self.assertEqual(left.token_ids, right.token_ids)
                     np.testing.assert_array_equal(left.expert_key, right.expert_key)
+                    np.testing.assert_array_equal(local.expert_key, right.expert_key)
                     self.assertEqual(right.request_id, "request-1" if leased else None)
                     self.assertEqual(right.model_step, 3 if leased else None)
                     self.assertEqual(right.routed_experts_shared, leased)
