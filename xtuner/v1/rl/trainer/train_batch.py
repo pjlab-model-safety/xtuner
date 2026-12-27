@@ -6,7 +6,7 @@ training worker only holds a ``TrainBatch | None``; roles and consumers borrow i
 
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Iterator, Literal, Sequence, cast
 
 import numpy as np
@@ -14,7 +14,7 @@ import ray
 import torch
 import torch.distributed as dist
 
-from xtuner.v1.data_proto.rl_data import MM_PIXEL_FIELDS, RolloutState, SamplerTopK
+from xtuner.v1.data_proto.rl_data import AUX_TOKEN_FIELD_DTYPE_NAMES, MM_PIXEL_FIELDS, RolloutState, SamplerTopK
 from xtuner.v1.data_proto.sequence_context import SequenceContext
 from xtuner.v1.model.compose.base import BaseComposeConfig
 from xtuner.v1.train.sp_batch_broadcast import broadcast_batch
@@ -53,6 +53,7 @@ class TrainSample:
     values: torch.Tensor | None = None
     returns: torch.Tensor | None = None
     advantages: torch.Tensor | None = None
+    aux_token_fields: dict[str, np.ndarray] = field(default_factory=dict)
 
 
 @dataclass(frozen=True)
@@ -66,6 +67,16 @@ class FullPack:
     indices: tuple[int, ...]
     lengths: tuple[int, ...]
     full_data: dict
+
+
+def check_aux_token_fields(state: RolloutState, expected: dict[str, str] | None) -> dict[str, str]:
+    """Infer or verify the batch schema for auxiliary token fields."""
+    actual = {name: values.dtype.name for name, values in (state.aux_token_fields or {}).items()}
+    if expected is not None and actual != expected:
+        raise ValueError(
+            f"Inconsistent aux_token_fields for rollout_id={state.rollout_id}: {actual}, expected {expected}"
+        )
+    return actual if expected is None else expected
 
 
 class TrainBatch:
@@ -104,6 +115,13 @@ class TrainBatch:
         self.pack_max_length = pack_max_length
         self.model_cfg = model_cfg
         self.teacher_loss_keys = teacher_loss_keys
+        schema = attrs.get("aux_token_field_dtypes")
+        for state in states:
+            schema = check_aux_token_fields(state, schema)
+        self._aux_dtypes = schema or {}
+        for name, dtype in self._aux_dtypes.items():
+            if dtype not in AUX_TOKEN_FIELD_DTYPE_NAMES:
+                raise ValueError(f"Unsupported dtype {dtype!r} for aux token field {name!r}")
         self.distillation_config = distillation_config
         self.required_loss_keys = list(required_loss_keys)
         self._load_sampler_topk = any(key in self.required_loss_keys for key in _SAMPLER_TOPK_KEYS)
@@ -233,7 +251,17 @@ class TrainBatch:
             if value is None:
                 continue
             assert value.shape[1] == seq_len, f"{key}: {value.shape[1]} vs {seq_len}"
-        return FullPack(indices, lengths, {"seq_ctx": seq_ctx, **fields})
+        full_data: dict = {"seq_ctx": seq_ctx, **fields}
+        if self._aux_dtypes:
+            aux = {}
+            for name, dtype in self._aux_dtypes.items():
+                packed = np.empty(seq_len, dtype=dtype)
+                if samples:
+                    np.concatenate([sample.aux_token_fields[name] for sample in samples], out=packed[:total_tokens])
+                packed[total_tokens:] = 0
+                aux[name] = torch.from_numpy(packed).unsqueeze(0)
+            full_data["aux_token_fields"] = aux
+        return FullPack(indices, lengths, full_data)
 
     def unpack_rows(self, pack: FullPack, full_rows: torch.Tensor) -> list[tuple[int, torch.Tensor]]:
         """Split full pack rows back into per-sample rows.
@@ -439,6 +467,11 @@ class TrainBatch:
         input_ids = cast(list[int], state.input_ids)
         labels = cast(list[int], state.labels)
         shifted_labels = labels[1:]
+        aux = {}
+        for name, values in (state.aux_token_fields or {}).items():
+            if values.shape != (len(labels),):
+                raise ValueError(f"Misaligned aux_token_fields[{name!r}] for rollout_id={state.rollout_id}")
+            aux[name] = values[1:]
 
         input_ids_t = cast(torch.LongTensor, torch.tensor(input_ids[:-1], dtype=torch.int64).unsqueeze(0))
         shifted_labels_t = torch.tensor(shifted_labels, dtype=torch.int64).unsqueeze(0)
@@ -476,6 +509,7 @@ class TrainBatch:
         return TrainSample(
             seq_ctx=seq_ctx,
             shifted_labels=shifted_labels_t,
+            aux_token_fields=aux,
             rollout_logprobs=rollout_logprobs,
             teacher_targets=teacher_adapter.rollout_teacher_targets(state, shifted_labels=shifted_labels),
             sampler_topk=sampler_topk,

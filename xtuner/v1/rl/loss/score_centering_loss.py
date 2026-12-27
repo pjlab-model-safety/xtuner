@@ -323,7 +323,9 @@ class ScoreCenteringLossContext(BaseRLLossContext):
             if loss_kwargs.old_logprobs is None:
                 # The old-policy pass records through compute_rollout_is; without it this is the only record, and
                 # each SP rank sees only its shard of the tokens.
-                cfg.rollout_is.record_ratio(logp_y.detach(), rollout_logprobs, valid)
+                cfg.rollout_is.record_ratio(
+                    logp_y.detach(), rollout_logprobs, valid, aux_token_fields=loss_kwargs.aux_token_fields or None
+                )
                 extra_info.update(
                     {
                         "reduced_sc_train_logp_sum": (logp_y.detach() * valid_float).sum(),
