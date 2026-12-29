@@ -447,25 +447,26 @@ class TestEmitterCallSites:
                 assert recorded["mtp_grad_parameter_coverage"][0] == pytest.approx(1.0)
             reset_metrics_recorder()
 
-    def test_actor_packing_timings_emitted(self, monkeypatch: pytest.MonkeyPatch) -> None:
-        from xtuner.v1.rl.trainer import actor_worker
+    def test_actor_packing_timings_emitted(self) -> None:
         from xtuner.v1.rl.trainer.actor_worker import ActorWorker
+        from xtuner.v1.rl.trainer.train_batch import PackSpec
 
         capture = _CaptureRecorder()
         set_metrics_recorder(cast(Any, capture))
-        monkeypatch.setattr(actor_worker, "iter_cpu_packs", lambda *args, **kwargs: iter(()))
-
-        def stop_all_reduce(*args: Any, **kwargs: Any) -> None:
-            raise RuntimeError("stop after packing metrics")
-
-        monkeypatch.setattr(actor_worker.dist, "all_reduce", stop_all_reduce)
-
         worker = object.__new__(ActorWorker)
         worker.rank = 7
+        worker.loss_cfg = None
+        worker._pack_spec = lambda *args, **kwargs: PackSpec(
+            need_visual=False, need_routed_experts=False, device="cpu"
+        )
+        worker._finalize_old_policy_metrics = lambda **kwargs: None
         worker.engine = SimpleNamespace(_maybe_precompute_float8_dynamic_scale_for_fsdp=lambda: None)
-        batch = SimpleNamespace(plan=SimpleNamespace(steps=[((0,),)]))
-        with pytest.raises(RuntimeError, match="stop after packing metrics"):
-            worker._collect_old_policy_snapshots(batch, {})  # type: ignore[arg-type]
+        batch = SimpleNamespace(
+            plan=SimpleNamespace(steps=[((0,),)]),
+            attrs={"rollout_idx": 1, "pack_loss_keys": [], "has_routed_experts": False},
+            iter_packs=lambda indices, spec: iter(()),
+        )
+        worker._collect_old_policy_snapshots(batch, {})  # type: ignore[arg-type]
         recorded = capture.by_name()
         assert set(recorded) == {"packing_pack_time_s", "packing_conversion_time_s"}
         assert recorded["packing_pack_time_s"][0] >= 0.0
