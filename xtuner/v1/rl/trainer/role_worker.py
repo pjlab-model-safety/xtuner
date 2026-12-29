@@ -407,7 +407,8 @@ class RoleWorker(ABC):
         return modules, vision_only
 
     def _any_rank_has_media(self, items: list[ModelItem]) -> bool:
-        """Whether any pack of this step on any rank carries images or video."""
+        """Whether any pack of this step on any rank carries images or
+        video."""
         local = any(
             tensor is not None and tensor.numel() > 0
             for item in items
