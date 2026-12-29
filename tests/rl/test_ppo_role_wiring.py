@@ -959,6 +959,7 @@ class TestRoleTrainUpdate(unittest.TestCase):
         role._global_train_step = 0
         role.lr_scheduler = MagicMock()
         role.engine = SimpleNamespace(
+            model=torch.nn.Linear(1, 1),
             train_step=MagicMock(
                 side_effect=lambda **kwargs: {
                     "logs_info": {},
