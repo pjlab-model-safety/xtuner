@@ -149,7 +149,8 @@ class MetricsConfig:
 
     @classmethod
     def from_env(cls, environ: Mapping[str, str] | None = None) -> MetricsConfig:
-        """Build configuration from XTuner and standard OpenTelemetry environment variables.
+        """Build configuration from XTuner and standard OpenTelemetry
+        environment variables.
 
         The endpoint is read from ``OTEL_EXPORTER_OTLP_METRICS_ENDPOINT``, then ``OTEL_EXPORTER_OTLP_ENDPOINT``, then
         ``XTUNER_OTEL_METRICS_ENDPOINT``. Headers come from ``OTEL_EXPORTER_OTLP_HEADERS`` with
@@ -197,7 +198,8 @@ class MetricsConfig:
 
 
 class MetricsRecorder:
-    """Process-wide recorder that exports XTuner engine diagnostics as OpenTelemetry metrics.
+    """Process-wide recorder that exports XTuner engine diagnostics as
+    OpenTelemetry metrics.
 
     Observations are set on synchronous OTel gauges named ``xtuner.train.<normalized key>`` (or the normalized name
     itself when it already starts with ``xtuner.``). Each record is a timestamped observation; the training step is not
@@ -357,7 +359,8 @@ class MetricsRecorder:
 
 
 def get_metrics_recorder() -> MetricsRecorder | None:
-    """Return the process-wide metrics recorder, creating it from env on first use.
+    """Return the process-wide metrics recorder, creating it from env on first
+    use.
 
     Returns ``None`` when ``XTUNER_OTEL_METRICS_ENABLED`` is not ``1`` or when configuration or creation fails.
     Failures are logged as warnings without secrets and never raise. The first successful creation registers an
@@ -410,7 +413,8 @@ def set_metrics_recorder(recorder: MetricsRecorder | None) -> None:
 
 
 def reset_metrics_recorder() -> None:
-    """Flush, close and clear the process-wide recorder so the next lookup re-reads env.
+    """Flush, close and clear the process-wide recorder so the next lookup re-
+    reads env.
 
     Returns:
         None
@@ -425,7 +429,8 @@ def reset_metrics_recorder() -> None:
 
 
 def record_metric(name: str, value: float | int, attributes: Mapping[str, str | int] | None = None) -> None:
-    """Record one metric on the process-wide recorder; a no-op when metrics export is disabled.
+    """Record one metric on the process-wide recorder; a no-op when metrics
+    export is disabled.
 
     Args:
         name (str): Metric key.
@@ -445,7 +450,8 @@ def record_metric(name: str, value: float | int, attributes: Mapping[str, str | 
 
 
 def record_training_metrics(metrics: Mapping[str, object], *, role: str, rank: int) -> None:
-    """Record one optimizer step's engine-internal diagnostics as OpenTelemetry metrics.
+    """Record one optimizer step's engine-internal diagnostics as OpenTelemetry
+    metrics.
 
     Only keys in :data:`ENGINE_INTERNAL_METRIC_KEYS` with int or float values are recorded, with point attributes
     ``{"role": role, "rank": int(rank)}``. The training step number is intentionally not an attribute because it would
