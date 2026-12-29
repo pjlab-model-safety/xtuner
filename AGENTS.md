@@ -42,6 +42,7 @@ RL 训练与 OPD 硬不变量：
 - 多 Teacher 前向须先 `all_reduce(MAX)` 对齐全局 chunk 数，0 命中 rank 仍跑架构匹配的分块 dummy pack 防死锁；Teacher 目标写回 CPU 只存 `int32` ID + 有效监督位，3D 目标宽度必须等于配置 `expected_top_k`（允许 `top_k > 256`），宽度不匹配立即报错；纯 Top-K OPD 仅在 `requires_old_logprobs` 全部门控（`skip_unused_old_logprobs`、3 个 `rollout_is` 阈值、`use_policy_gradient`、`task_adv_weight`、`use_kl_loss`、`loss_type`）证明旧策略 logprobs 未使用时才走零前向快路径。
 - Loss 额外读取的 pack 字段由 `BaseRLLossConfig.required_loss_keys` 声明，经 `ActorWorker._stage_loss_keys()` 进入 `PackSpec.loss_keys`，由 `TrainBatch(required_loss_keys=...)` 一次性加载、位移与校验；如 score centering 的 `sampler_topk_ids` / `sampler_topk_logprobs`，padding 与 SP 补齐分别保持 `-1` / `-inf`，未声明的 loss 不物化。
 - `RL*TokenizeFn` 仅服务 Reasoning RL / 直连多轮离线预分词，严禁在 `TrialAgentLoop` 中依赖其分词或开启无用视觉解码；Agent RL 在线分词权威入口是 `SessionServer` + `RolloutTraceStore`。
+- 逐 token 辅助字段 `aux_token_fields` 只能通过 `RolloutState.set_training_fields` 发布，经 Controller 批次 schema 与 Actor `PackSpec.loss_keys` 进入 `TrainBatch`/`BaseRLLossKwargs`；每个样本打包先丢首项，真实与空 pack 按 schema 零填充（含 padding-only rank）并保持 dtype，未声明 schema 的批次不得合成该字段。
 - `Sampler` 须通过 `RolloutState.clone_for_attempt()` 派生每份尝试态；Attempt 与源模板同指 `mm_info` 时任意 `prompt_repeat_k`（含复用源模板的 `K=1`）都标记 `mm_info_shared=True`，禁止回退 `copy.deepcopy+memo`。单份 `discard_rollout_state()` 严禁对共享 `mm_info` / `routed_experts` Ray Ref 调用 `ray.internal.free`。
 
 ## 错误处理与中文注释

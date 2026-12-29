@@ -355,14 +355,17 @@ class TestScoreCenteringModes:
 
 class _RecordingRolloutIS(RolloutImportanceSampling):
     calls: ClassVar[list[tuple[torch.Tensor, torch.Tensor, torch.Tensor]]] = []
+    aux_calls: ClassVar[list[dict[str, torch.Tensor] | None]] = []
 
     def record_ratio(
         self,
         old_log_prob: torch.Tensor,
         rollout_log_prob: torch.Tensor,
         response_mask: torch.Tensor,
+        aux_token_fields: dict[str, torch.Tensor] | None = None,
     ) -> None:
         self.calls.append((old_log_prob.clone(), rollout_log_prob.clone(), response_mask.clone()))
+        self.aux_calls.append(aux_token_fields)
 
 
 class TestScoreCenteringSkipOldLogprobs:
@@ -394,6 +397,9 @@ class TestScoreCenteringSkipOldLogprobs:
         # 行为:无旧策略前向时损失逐 chunk 记录 ratio;有 old_logprobs 时不记录。
         data, hidden, head = _hidden_case(seed=5)
         chunk_size = 2 if mode == "chunk" else None
+        buckets = torch.arange(data["shifted_labels"].numel(), dtype=torch.uint8).unsqueeze(0)
+        data["aux_token_fields"] = {"lag_buckets": buckets}
+        _RecordingRolloutIS.aux_calls.clear()
         cfg = _config("tis", mode=mode, chunk_size=chunk_size, rollout_is=_RecordingRolloutIS())
         _RecordingRolloutIS.calls.clear()
         skipped = _parameter_grads(cfg, data, hidden, head)
@@ -411,6 +417,8 @@ class TestScoreCenteringSkipOldLogprobs:
         valid = data["shifted_labels"] != IGNORE_IDX
         num_chunks = (valid.shape[1] + 1) // 2 if mode == "chunk" else 1
         assert len(skipped_calls) == num_chunks
+        recorded = torch.cat([aux["lag_buckets"] for aux in _RecordingRolloutIS.aux_calls], dim=1)
+        torch.testing.assert_close(recorded, buckets)
         assert _RecordingRolloutIS.calls == []
         recorded_old = torch.cat([call[0] for call in skipped_calls], dim=1)
         recorded_rollout = torch.cat([call[1] for call in skipped_calls], dim=1)
@@ -436,6 +444,9 @@ class TestScoreCenteringSkipOldLogprobs:
         # 行为:step 0 捕获只保存训练 logprob 且不在 loss_fn 记录 ratio;消费后旧策略指标路径记录一次。
         data, hidden, head = _hidden_case(seed=5)
         chunk_size = 2 if mode == "chunk" else None
+        buckets = torch.arange(data["shifted_labels"].numel(), dtype=torch.uint8).unsqueeze(0)
+        data["aux_token_fields"] = {"lag_buckets": buckets}
+        _RecordingRolloutIS.aux_calls.clear()
         cfg = _config(
             "tis",
             mode=mode,
@@ -466,6 +477,7 @@ class TestScoreCenteringSkipOldLogprobs:
         ctx.compute_rollout_is(None, torch.tensor([valid.sum()]))
         assert len(_RecordingRolloutIS.calls) == 1
         torch.testing.assert_close(_RecordingRolloutIS.calls[0][0], logp_y.squeeze(-1))
+        torch.testing.assert_close(_RecordingRolloutIS.aux_calls[0]["lag_buckets"], buckets)
         assert "reduced_sc_train_logp_sum" in extra_info
 
 
@@ -701,6 +713,7 @@ class _FakeEngine:
     def __init__(self) -> None:
         torch.manual_seed(0)
         self.head = torch.nn.Linear(HIDDEN_SIZE, VOCAB_SIZE, bias=False)
+        self.model = self.head
         self.forward_only_calls = 0
         self.fp8_precompute_calls = 0
         self.train_step_calls = 0
@@ -731,7 +744,8 @@ class _FakeEngine:
         self.step_contexts.append(contexts)
         return {"total_loss": total, "logs_info": {}, "extra_info": extra_info}
 
-    def clip_grad_norm(self) -> torch.Tensor:
+    def clip_grad_norm(self, *, discard_grad_modules: tuple[torch.nn.Module, ...] = ()) -> torch.Tensor:
+        assert not discard_grad_modules
         return torch.tensor(1.0)
 
     def step_optimizer(self, grad_norm) -> bool:

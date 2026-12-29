@@ -118,6 +118,7 @@ class _FakeEngine:
     def __init__(self) -> None:
         torch.manual_seed(0)
         self.head = torch.nn.Linear(DIM, VOCAB, bias=False)
+        self.model = self.head
         self.forward_only_calls = 0
         self.fp8_precompute_calls = 0
         self.train_step_calls = 0
@@ -150,7 +151,8 @@ class _FakeEngine:
         self.step_contexts.append(contexts)
         return {"total_loss": total, "logs_info": {}, "extra_info": extra_info}
 
-    def clip_grad_norm(self) -> torch.Tensor:
+    def clip_grad_norm(self, *, discard_grad_modules: tuple[torch.nn.Module, ...] = ()) -> torch.Tensor:
+        assert not discard_grad_modules
         return torch.tensor(1.0)
 
     def step_optimizer(self, grad_norm) -> bool:
