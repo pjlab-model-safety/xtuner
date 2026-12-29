@@ -26,6 +26,7 @@ from xtuner.v1.profiler import profiling_memory, profiling_time
 from xtuner.v1.rl.distillation import TrainTeacherManager, TrainTeacherTimings
 from xtuner.v1.rl.loss import BaseRLLossConfig, BaseRLLossContext, kl_penalty
 from xtuner.v1.rl.model_utils import build_frozen_model
+from xtuner.v1.rl.trace import record_training_metrics
 from xtuner.v1.rl.weight_update import WeightUpdater
 from xtuner.v1.utils import get_device, get_device_memory_stats, get_torch_device_module
 
@@ -388,6 +389,14 @@ class ActorWorker(RoleWorker):
 
         worker_log_item["packing_pack_time_s"] = time.perf_counter() - pack_time_begin
         worker_log_item["packing_conversion_time_s"] = 0.0
+        record_training_metrics(
+            {
+                "packing_pack_time_s": worker_log_item["packing_pack_time_s"],
+                "packing_conversion_time_s": worker_log_item["packing_conversion_time_s"],
+            },
+            role=self.role_name,
+            rank=self.rank,
+        )
         self._finalize_old_policy_metrics(
             rollout_idx=batch.attrs["rollout_idx"],
             stats=stats,
@@ -551,6 +560,14 @@ class ActorWorker(RoleWorker):
                 **train_step_info["extra_info"].get(),
                 "efficient_attn_ratio": train_step_info["efficient_attn_ratio"],
             }
+            record_training_metrics(
+                {
+                    **worker_log_item["sft_train_metrics"],
+                    "step_consumed_tokens": train_step_info["step_consumed_tokens"],
+                },
+                role=self.role_name,
+                rank=self.rank,
+            )
         return worker_log_item
 
     def _log_start_policy_metrics(
