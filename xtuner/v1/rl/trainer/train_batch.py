@@ -208,12 +208,7 @@ def check_aux_token_fields(state: RolloutState, expected: dict[str, str] | None)
 
 class TrainBatch:
     """Own one local batch and expose only fully materialized ``ReadyPack``
-    objects.
-
-    ``required_loss_keys`` are the optional pack fields the active policy loss
-    declares (``BaseRLLossConfig.required_loss_keys``), such as the sampler top-k
-    fields; samples load and validate exactly those extras once up front.
-    """
+    objects."""
 
     def __init__(
         self,
