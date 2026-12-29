@@ -455,7 +455,7 @@ class TestEmitterCallSites:
         set_metrics_recorder(cast(Any, capture))
         worker = object.__new__(ActorWorker)
         worker.rank = 7
-        worker.loss_cfg = None
+        worker.loss_cfg = SimpleNamespace(required_loss_keys=(), requires_old_logprobs=True)
         worker._pack_spec = lambda *args, **kwargs: PackSpec(
             need_visual=False, need_routed_experts=False, device="cpu"
         )
@@ -464,6 +464,7 @@ class TestEmitterCallSites:
         batch = SimpleNamespace(
             plan=SimpleNamespace(steps=[((0,),)]),
             attrs={"rollout_idx": 1, "pack_loss_keys": [], "has_routed_experts": False},
+            aux_token_field_dtypes={},
             iter_packs=lambda indices, spec: iter(()),
         )
         worker._collect_old_policy_snapshots(batch, {})  # type: ignore[arg-type]
