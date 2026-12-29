@@ -36,7 +36,7 @@ References:
 - Off-policy RL: https://fengyao.notion.site/off-policy-rl
 """
 
-from typing import Any, Optional, Tuple
+from typing import Any, Mapping, Optional, Tuple
 
 import torch
 import torch.distributed as dist
@@ -88,8 +88,14 @@ class RolloutImportanceSampling(BaseModel):
         rollout_log_prob: torch.Tensor,
         num_tokens: torch.Tensor,
         response_mask: torch.Tensor,
+        aux_token_fields: Mapping[str, torch.Tensor] | None = None,
     ) -> tuple[Optional[torch.Tensor], torch.Tensor, dict[str, Any], dict[str, Any]]:
-        self.record_ratio(old_log_prob=old_log_prob, rollout_log_prob=rollout_log_prob, response_mask=response_mask)
+        self.record_ratio(
+            old_log_prob=old_log_prob,
+            rollout_log_prob=rollout_log_prob,
+            response_mask=response_mask,
+            aux_token_fields=aux_token_fields,
+        )
         mismatch_metrics = compute_mismatch_metrics(
             old_log_prob=old_log_prob, rollout_log_prob=rollout_log_prob, response_mask=response_mask
         )
@@ -118,6 +124,7 @@ class RolloutImportanceSampling(BaseModel):
         old_log_prob: torch.Tensor,
         rollout_log_prob: torch.Tensor,
         response_mask: torch.Tensor,
+        aux_token_fields: Mapping[str, torch.Tensor] | None = None,
     ) -> None:
         """Record the training/sampler log-probability ratio of the valid
         tokens.
@@ -130,8 +137,10 @@ class RolloutImportanceSampling(BaseModel):
             old_log_prob (torch.Tensor): Log probability of the sampled token under the training policy, ``[1, T]``.
             rollout_log_prob (torch.Tensor): Log probability of the sampled token under the sampler, ``[1, T]``.
             response_mask (torch.Tensor): Mask of the tokens to record, ``[1, T]``.
+            aux_token_fields (Mapping[str, torch.Tensor] | None): Optional per-token auxiliary fields aligned with
+                the recorded positions; the same value the loss kwargs carry for this pack or chunk.
         """
-        del old_log_prob, rollout_log_prob, response_mask
+        del old_log_prob, rollout_log_prob, response_mask, aux_token_fields
 
 
 def compute_rollout_importance_weights(
