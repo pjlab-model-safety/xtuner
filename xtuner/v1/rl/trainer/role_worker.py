@@ -15,6 +15,7 @@ import torch.distributed as dist
 from xtuner.v1.loss.critic_loss import CriticLossConfig
 from xtuner.v1.model.base import ModelItem
 from xtuner.v1.rl.loss import BaseRLLossConfig
+from xtuner.v1.rl.trace import record_training_metrics
 from xtuner.v1.train.trainer import LoadCheckpointConfig
 from xtuner.v1.utils import get_device, get_device_memory_stats, get_torch_device_module
 
@@ -417,6 +418,7 @@ class RoleWorker(ABC):
                 **device_memory_metrics,
             },
         )
+        record_training_metrics(train_log_item, role=self.role_name, rank=self.rank)
         memory_keys = {"max_memory", "reserved_memory", *device_memory_metrics}
         log_items = [
             f"{key}={value:.4f}" if isinstance(value, float) else f"{key}={value}"
