@@ -397,12 +397,12 @@ class TestTrainBatchAuxFields(unittest.TestCase):
         )
         self.assertIn("aux_token_fields", all_fields.loss_fields)
 
-        actor = ActorWorker
-        keys = actor._stage_loss_keys(SimpleNamespace(), batch, include_teacher_keys=False)
+        actor = SimpleNamespace(loss_cfg=GRPOLossConfig(policy_loss_cfg={}))
+        keys = ActorWorker._stage_loss_keys(actor, batch, include_teacher_keys=False)
         self.assertIn("aux_token_fields", keys)
 
         plain_batch = _batch([_state()], pack_loss_keys=["rollout_logprobs"])
-        plain_keys = actor._stage_loss_keys(SimpleNamespace(), plain_batch, include_teacher_keys=False)
+        plain_keys = ActorWorker._stage_loss_keys(actor, plain_batch, include_teacher_keys=False)
         self.assertNotIn("aux_token_fields", plain_keys)
 
     def test_name_collisions(self):
