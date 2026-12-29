@@ -345,7 +345,9 @@ class ScoreCenteringLossContext(BaseRLLossContext):
                 # each SP rank sees only its shard of the tokens. Step 0 capture binds old_logprobs after this
                 # forward and reports through that same pass, so it must not record here too.
                 if not self.capture_start_logprobs:
-                    cfg.rollout_is.record_ratio(logp_y.detach(), rollout_logprobs, valid)
+                    cfg.rollout_is.record_ratio(
+                        logp_y.detach(), rollout_logprobs, valid, aux_token_fields=loss_kwargs.aux_token_fields or None
+                    )
                 extra_info.update(
                     {
                         "reduced_sc_train_logp_sum": (logp_y.detach() * valid_float).sum(),
