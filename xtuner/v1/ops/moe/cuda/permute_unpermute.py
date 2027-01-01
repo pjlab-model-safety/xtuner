@@ -205,15 +205,16 @@ def cuda_token_unpermute(input_act, row_id_map, probs=None) -> Tensor:
 def cuda_token_permute_torch(
     input_act, indices, num_topK: int | None = None, num_out_tokens=0, num_negative_one_in_indices=0
 ) -> tuple[Tensor, Tensor]:
-    assert num_topK is None and num_out_tokens == 0 and num_negative_one_in_indices == 0, (
-        f"Unexpected arguments: num_topK={num_topK}, num_out_tokens={num_out_tokens}, num_negative_one_in_indices={num_negative_one_in_indices}"
-    )
+    assert num_topK is None, f"Unexpected argument: num_topK={num_topK}"
     if indices.dim() == 1:
         topk = 1
     else:
         topk = indices.size(1)
-    flatten_indices = indices.view(-1)
-    sorted_indices = torch.argsort(flatten_indices, stable=True)
+    sorted_indices = torch.argsort(indices.flatten(), stable=True)
+    # DeepEP's -1 routes sort first. Slice by host counts to keep original slot IDs without a device sync.
+    sorted_indices = sorted_indices[num_negative_one_in_indices:]
+    if num_out_tokens:
+        sorted_indices = sorted_indices[:num_out_tokens]
 
     permuted_tokens = input_act.index_select(0, sorted_indices // topk)
     return permuted_tokens, sorted_indices
