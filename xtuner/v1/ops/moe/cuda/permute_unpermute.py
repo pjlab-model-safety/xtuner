@@ -43,8 +43,9 @@ def _(
     num_topK: int,
     num_out_tokens: int,
     num_negative_one_in_indices: int,
-):
-    permuted_act = input_act.new_empty((input_act.shape[0] * num_topK, *input_act.shape[1:]))
+) -> tuple[Tensor, Tensor]:
+    rows = num_out_tokens if num_out_tokens > 0 else input_act.shape[0] * num_topK
+    permuted_act = input_act.new_empty((rows, *input_act.shape[1:]))
     row_id_map = indices.new_empty((indices.numel(),))
     return permuted_act, row_id_map
 
@@ -58,7 +59,7 @@ def _unpermute(input: Tensor, row_id_map: Tensor, prob: Tensor, max_tokens: int,
 
 @_unpermute.register_fake
 def _(input: Tensor, row_id_map: Tensor, prob: Tensor, max_tokens: int, num_topK: int) -> Tensor:
-    return input.new_empty((input.shape[0] // num_topK, *input.shape[1:]))
+    return input.new_empty((max_tokens, *input.shape[1:]))
 
 
 @torch.library.custom_op("moe::unpermute_bwd", mutates_args=())
@@ -81,11 +82,11 @@ def _(
     input_bwd: Tensor,
     input_fwd: Tensor,
     row_id_map: Tensor,
-    prob: Tensor,
+    prob: Tensor | None = None,
 ) -> tuple[Tensor, Tensor]:
     act_grad = torch.empty_like(input_fwd)
-    topk = input_fwd.shape[0] // input_bwd.shape[0]
-    prob_grad = torch.empty((input_bwd.size(0), topk), dtype=torch.float32, device=input_bwd.device)
+    shape = prob.shape if prob is not None else (input_bwd.size(0), 1)
+    prob_grad = input_bwd.new_empty(shape, dtype=torch.float32)
     return act_grad, prob_grad
 
 
