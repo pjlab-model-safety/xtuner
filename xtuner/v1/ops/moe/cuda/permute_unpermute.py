@@ -70,9 +70,8 @@ def _unpermute_bwd(
 ) -> tuple[Tensor, Tensor]:
     if not input_bwd.is_contiguous():
         input_bwd = input_bwd.contiguous()
-    topk = input_fwd.shape[0] // input_bwd.shape[0]
     if prob is None:
-        prob = torch.ones([input_bwd.size(0), topk], dtype=torch.float32, device=input_bwd.device)
+        prob = torch.ones([input_bwd.size(0), 1], dtype=torch.float32, device=input_bwd.device)
     return backend.unpermute_bwd(input_bwd, input_fwd, row_id_map, prob)
 
 
@@ -160,7 +159,7 @@ class UnpermuteMoE_topK(torch.autograd.Function):
         if probs is not None and probs.dtype != torch.float32:
             probs = probs.to(torch.float32)
 
-        num_tokens = probs.size(0) if probs is not None else input_act.size(0)
+        num_tokens = probs.size(0) if probs is not None else row_id_map.numel()
         num_topK = probs.size(1) if probs is not None else 1
 
         unpermuted_output = _unpermute(
@@ -211,6 +210,13 @@ def cuda_token_permute_torch(
     else:
         topk = indices.size(1)
     sorted_indices = torch.argsort(indices.flatten(), stable=True)
+    if topk == 1:
+        # Without weights, the full map length is the only record of the original token count.
+        if num_negative_one_in_indices:
+            sorted_indices = sorted_indices.roll(-num_negative_one_in_indices)
+        count = num_out_tokens or indices.numel() - num_negative_one_in_indices
+        return input_act.index_select(0, sorted_indices[:count]), sorted_indices
+
     # DeepEP's -1 routes sort first. Slice by host counts to keep original slot IDs without a device sync.
     sorted_indices = sorted_indices[num_negative_one_in_indices:]
     if num_out_tokens:
@@ -225,15 +231,11 @@ def cuda_token_unpermute_torch(
     row_id_map: torch.Tensor,
     probs: torch.Tensor | None = None,
 ) -> Tensor:
+    num_unpermuted_tokens = probs.numel() if probs is not None else row_id_map.numel()
+    topk = probs.size(1) if probs is not None else 1
+    if topk == 1:
+        row_id_map = row_id_map[: input_act.size(0)]
     assert row_id_map.numel() == input_act.size(0)
-    if probs is not None:
-        # Unpermute and merge the tokens with their probs
-        num_unpermuted_tokens = probs.numel()
-        topk = probs.size(1)
-    else:
-        # Unpermute the tokens without merge
-        num_unpermuted_tokens = input_act.size(0)
-        topk = 1
 
     unpermuted_tokens = torch.zeros(
         [num_unpermuted_tokens, input_act.shape[-1]],
