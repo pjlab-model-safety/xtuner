@@ -24,7 +24,7 @@ from .worker import TrainBatchAttr, TrainingWorker, WorkerConfig, WorkerLogItem
 if TYPE_CHECKING:
     from xtuner.v1.rl.advantage.base import AdvantageEstimator
 
-TRAIN_RAY_GET_TIMEOUT = os.getenv("XTUNER_TRAIN_RAY_GET_TIMEOUT", 5 * 3600)  # default 5 hours
+TRAIN_RAY_GET_TIMEOUT = float(os.getenv("XTUNER_TRAIN_RAY_GET_TIMEOUT", 5 * 3600))  # default 5 hours
 
 
 class _GroupRewardInfo(TypedDict):
