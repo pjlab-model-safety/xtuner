@@ -98,8 +98,13 @@ class PermuteMoE_topK(torch.autograd.Function):
         num_out_tokens: int = 0,
         num_negative_one_in_indices: int = 0,
     ):
+        ctx.num_tokens = input_act.size(0)
         if not input_act.numel():
             return input_act, None
+        # GroupedGEMM interprets zero output rows as an unspecified count.
+        if num_negative_one_in_indices and num_negative_one_in_indices == indices.numel():
+            row_id_map = indices.new_full((indices.numel(),), -1, dtype=torch.int32)
+            return input_act.new_empty((0, *input_act.shape[1:])), row_id_map
 
         if indices.dtype != torch.int32:
             indices = indices.to(torch.int32)
@@ -122,7 +127,6 @@ class PermuteMoE_topK(torch.autograd.Function):
         )
 
         ctx.row_id_map = row_id_map
-        ctx.num_tokens = indices.size(0)
         ctx.num_topK = num_topK
         return permuted_act, row_id_map
 
@@ -131,7 +135,8 @@ class PermuteMoE_topK(torch.autograd.Function):
         ctx, permuted_act_grad: Tensor, row_id_map_grad: None
     ) -> tuple[Tensor, None, None, None]:
         if not permuted_act_grad.numel():
-            return permuted_act_grad, None, None, None
+            grad = permuted_act_grad.new_zeros((ctx.num_tokens, *permuted_act_grad.shape[1:]))
+            return grad, None, None, None
 
         permuted_act_grad = permuted_act_grad.contiguous()
 
@@ -147,8 +152,11 @@ class UnpermuteMoE_topK(torch.autograd.Function):
     @staticmethod
     def forward(ctx, input_act: Tensor, row_id_map: Tensor, probs: Tensor | None = None):
         if not input_act.numel():
-            ctx.probs = probs
-            return input_act
+            ctx.save_for_backward(input_act, row_id_map, probs)
+            if row_id_map is None:
+                return input_act
+            num_tokens = probs.size(0) if probs is not None else row_id_map.numel()
+            return input_act.new_zeros((num_tokens, *input_act.shape[1:]))
 
         if not input_act.is_contiguous():
             input_act = input_act.contiguous()
@@ -176,10 +184,10 @@ class UnpermuteMoE_topK(torch.autograd.Function):
 
     @staticmethod
     def backward(ctx, unpermuted_act_grad: Tensor) -> tuple[Tensor | None, None, Tensor | None]:  # type: ignore[override]
-        if not unpermuted_act_grad.numel():
-            return unpermuted_act_grad, None, ctx.probs
-
         input_act, row_id_map, probs = ctx.saved_tensors
+        if not input_act.numel():
+            prob_grad = torch.zeros_like(probs) if ctx.needs_input_grad[2] else None
+            return torch.zeros_like(input_act), None, prob_grad
 
         act_grad = None
         prob_grad = None
