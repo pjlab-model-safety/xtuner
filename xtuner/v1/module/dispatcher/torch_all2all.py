@@ -69,7 +69,6 @@ class TorchAll2AllPreCombineResult(PreCombineResult):
 
 class TorchAll2AllCombineResult(CombineResult):
     forward_finished_event: torch.cuda.Event | None
-    backward_previous_event: torch.cuda.Event | None
 
 
 class TorchAll2AllPostCombineResult(PostCombineResult): ...
@@ -210,7 +209,6 @@ class _AsyncCombine(Function):
         output_splits: list[int],
         forward_previous_event: torch.cuda.Event,
         forward_finished_event: torch.cuda.Event,
-        backward_previous_event: torch.cuda.Event,
         backward_finished_event: torch.cuda.Event,
         comm_stream: torch.cuda.Stream,
         process_group: dist.ProcessGroup,
@@ -235,7 +233,6 @@ class _AsyncCombine(Function):
         ctx.comm_stream = comm_stream
         ctx.group = process_group
 
-        ctx.backward_previous_event = backward_previous_event
         ctx.backward_finished_event = backward_finished_event
 
         return out
@@ -243,15 +240,15 @@ class _AsyncCombine(Function):
     @staticmethod
     def backward(
         ctx, grad_output: torch.Tensor, *args
-    ) -> tuple[torch.Tensor | None, None, None, None, None, None, None, None, None]:
+    ) -> tuple[torch.Tensor | None, None, None, None, None, None, None, None]:
         world_size = dist.get_world_size(group=ctx.group)
         if world_size == 1:
-            return grad_output, None, None, None, None, None, None, None, None
+            return grad_output, None, None, None, None, None, None, None
 
         compute_stream = torch.cuda.current_stream()
+        # A hook on the last unpermute op fires before the full gradient is ready.
+        ctx.comm_stream.wait_stream(compute_stream)
         with torch.cuda.stream(ctx.comm_stream):
-            if ctx.backward_previous_event is not None:
-                ctx.comm_stream.wait_event(ctx.backward_previous_event)
             out = torch.empty(ctx.input_shape, device=grad_output.device, dtype=grad_output.dtype)
             dist.all_to_all_single(
                 out,
@@ -267,7 +264,7 @@ class _AsyncCombine(Function):
             if ctx.backward_finished_event is not None:
                 ctx.backward_finished_event.record(ctx.comm_stream)
         _record_stream(out, compute_stream)
-        return out, None, None, None, None, None, None, None, None
+        return out, None, None, None, None, None, None, None
 
 
 _async_combine = copy_method_signature(_AsyncCombine.forward)(_AsyncCombine.apply)
@@ -600,11 +597,9 @@ class TorchAll2AllDispatcher(
                 group=self._process_group,
             )
             forward_finished_event = None
-            backward_previous_event = None
         else:
             forward_previous_event = pre_combined["forward_finished_event"]
             forward_finished_event = cast(torch.cuda.Event, torch.cuda.Event())
-            backward_previous_event = cast(torch.cuda.Event, torch.cuda.Event())
             backward_finished_event = pre_combined["backward_previous_event"]
 
             assert forward_previous_event is not None, "Please use `async_op=True` for combine_preprocess!"
@@ -634,7 +629,6 @@ class TorchAll2AllDispatcher(
                 dispatched["input_splits"],
                 forward_previous_event,
                 forward_finished_event,
-                backward_previous_event,
                 backward_finished_event,
                 self._comm_stream,
                 self._process_group,
@@ -644,7 +638,6 @@ class TorchAll2AllDispatcher(
             return TorchAll2AllCombineResult(
                 hidden_states=hidden_states,
                 forward_finished_event=forward_finished_event,
-                backward_previous_event=backward_previous_event,
             )
         else:
             raise NotImplementedError
@@ -660,33 +653,16 @@ class TorchAll2AllDispatcher(
         combined: TorchAll2AllCombineResult,
         async_op: bool = False,
     ) -> PostCombineResult:
-        if not async_op:
-            hidden_states = unpermute(
-                combined["hidden_states"],
-                pre_dispatched["row_id_map"],
-                probs=dispatched["topk_weights"],
-            )
-            backward_finished_event = None
-        else:
+        if async_op:
             forward_previous_event = combined["forward_finished_event"]
-            backward_finished_event = combined["backward_previous_event"]
             assert forward_previous_event is not None, "Please use `async_op=True` for combine!"
-            assert backward_finished_event is not None, "Please use `async_op=True` for combine!"
             self.wait_comm_stream(forward_previous_event)
-            hidden_states = unpermute(
-                combined["hidden_states"],
-                pre_dispatched["row_id_map"],
-                probs=dispatched["topk_weights"],
-            )
-            if hidden_states.grad_fn is not None:
-                hidden_states.grad_fn.register_hook(
-                    get_backward_hook(
-                        backward_finished_event=backward_finished_event,
-                        name="TorchAll2AllDispatcher.combine_postprocess",
-                        debug=XTUNER_DISPATCHER_DEBUG,
-                    )
-                )
 
+        hidden_states = unpermute(
+            combined["hidden_states"],
+            pre_dispatched["row_id_map"],
+            probs=dispatched["topk_weights"],
+        )
         return PostCombineResult(hidden_states=hidden_states)
 
     def wait_comm_stream(self, event: torch.cuda.Event):

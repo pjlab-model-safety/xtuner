@@ -1,5 +1,7 @@
+from contextlib import nullcontext
 from types import SimpleNamespace
 from typing import Any
+from unittest.mock import Mock
 
 import pytest
 import torch
@@ -115,7 +117,7 @@ class TestAsyncAll2AllStreamLifetime:
 
         monkeypatch.setattr(all2all, "all_to_all_single_autograd", fake_collective)
         output = _AsyncCombine.forward(
-            SimpleNamespace(), hidden_states, [], [], previous, finished, None, None, comm_stream, None
+            SimpleNamespace(), hidden_states, [], [], previous, finished, None, comm_stream, None
         )
         assert not output.completed
         compute_stream.wait_event(finished)
@@ -168,3 +170,49 @@ class TestAsyncAll2AllStreamLifetime:
             torch.cuda.synchronize()
             torch.utils.deterministic.fill_uninitialized_memory = fill
             torch.use_deterministic_algorithms(deterministic, warn_only=warn_only)
+
+
+class TestAsyncCombineBackwardOrdering:
+    def test_combine_backward_comm_waits_for_all_grad_producers(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        """The comm stream must order behind every compute-stream op that writes ``grad_output``."""
+        from xtuner.v1.ops.moe.cuda.permute_unpermute import cuda_token_unpermute_torch
+
+        compute, comm = Mock(), Mock()
+        order: list[str] = []
+
+        def wait_stream(stream: Any) -> None:
+            assert stream is compute
+            order.append("wait")
+
+        def collective(output: torch.Tensor, input_: torch.Tensor, **kwargs: Any) -> None:
+            order.append("read")
+            output.copy_(input_)
+
+        comm.wait_stream.side_effect = wait_stream
+        monkeypatch.setattr(torch.cuda, "Event", Mock)
+        monkeypatch.setattr(torch.cuda, "current_stream", lambda: compute)
+        monkeypatch.setattr(torch.cuda, "stream", nullcontext)
+        monkeypatch.setattr(torch.Tensor, "record_stream", lambda self, stream: None)
+        monkeypatch.setattr(dist, "get_world_size", lambda group: 2)
+        monkeypatch.setattr(dist, "all_to_all_single", collective)
+        monkeypatch.setattr(all2all, "all_to_all_single_autograd", lambda value, **kwargs: value.clone())
+        monkeypatch.setattr(all2all, "unpermute", cuda_token_unpermute_torch)
+
+        dispatcher = object.__new__(all2all.TorchAll2AllDispatcher)
+        dispatcher._comm_stream = comm
+        dispatcher._expert_tp = None
+        dispatcher._process_group = None
+        weights = torch.randn(2, 2, requires_grad=True)
+        stages = dict(
+            pre_dispatched={"row_id_map": torch.tensor([3, 2, 1, 0])},
+            dispatched={"topk_weights": weights, "input_splits": [2, 2], "output_splits": [2, 2]},
+            post_dispatched={"row_ids_map": torch.arange(4)},
+            async_op=True,
+        )
+        expert_out = torch.randn(4, 3, requires_grad=True)
+        pre = dispatcher.combine_preprocess(hidden_states=expert_out, **stages)
+        combined = dispatcher.combine(pre_combined=pre, **stages)
+        combined["hidden_states"].register_hook(lambda grad: order.append("grad"))
+        result = dispatcher.combine_postprocess(pre_combined=pre, combined=combined, **stages)
+        result["hidden_states"].sum().backward()
+        assert order == ["grad", "wait", "read"]
