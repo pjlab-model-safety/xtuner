@@ -181,15 +181,8 @@ class UnpermuteMoE_topK(torch.autograd.Function):
 
         input_act, row_id_map, probs = ctx.saved_tensors
 
-        act_grad = None
-        prob_grad = None
-        if ctx.needs_input_grad[0]:
-            act_grad, prob_grad = _unpermute_bwd(unpermuted_act_grad, input_act, row_id_map, probs)
-
-        if not ctx.needs_input_grad[2]:
-            prob_grad = None
-
-        return act_grad, None, prob_grad
+        act_grad, prob_grad = _unpermute_bwd(unpermuted_act_grad, input_act, row_id_map, probs)
+        return act_grad if ctx.needs_input_grad[0] else None, None, prob_grad if ctx.needs_input_grad[2] else None
 
 
 def cuda_token_permute(
