@@ -6,6 +6,21 @@ from xtuner.v1.ops.moe.cuda.permute_unpermute import cuda_token_permute_torch, c
 
 
 class TestTorchTokenPermute:
+    @pytest.mark.parametrize("ids", [[1, -1, 0], [-1, 0, 1], [1, 0, -1], [-1, -1], [], [1, 0]])
+    def test_unweighted_top1(self, ids: list[int]) -> None:
+        indices = torch.tensor(ids, dtype=torch.int32)
+        hidden = torch.randn(len(ids), 4, requires_grad=True)
+        masked = ids.count(-1)
+        routed, rows = cuda_token_permute_torch(
+            hidden, indices, num_out_tokens=len(ids) - masked, num_negative_one_in_indices=masked
+        )
+        output = cuda_token_unpermute_torch(routed, rows)
+        mask = indices[:, None] == -1
+        torch.testing.assert_close(output, hidden.masked_fill(mask, 0))
+        grad = torch.randn_like(hidden)
+        output.backward(grad)
+        torch.testing.assert_close(hidden.grad, grad.masked_fill(mask, 0))
+
     @pytest.mark.parametrize(
         ("indices", "slots"),
         [
@@ -29,7 +44,11 @@ class TestTorchTokenPermute:
             counts = {}  # Ordinary top-1 dispatch uses the defaults.
         permuted, row_map = cuda_token_permute_torch(hidden, indices.int(), **counts)
         expected_slots = torch.tensor(slots, dtype=torch.long)
-        torch.testing.assert_close(row_map, expected_slots)
+        if routes.size(1) == 1:
+            assert row_map.numel() == indices.numel()
+            torch.testing.assert_close(row_map[: len(slots)], expected_slots)
+        else:
+            torch.testing.assert_close(row_map, expected_slots)
         torch.testing.assert_close(permuted, hidden[expected_slots // routes.size(1)])
 
         # Give each expert a distinct scale, then compare with a dense masked computation.
